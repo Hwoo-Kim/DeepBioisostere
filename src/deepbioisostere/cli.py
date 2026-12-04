@@ -7,6 +7,7 @@ an environment where the scientific stack is broken.
 
 from __future__ import annotations
 
+import json
 import logging
 import sys
 from pathlib import Path
@@ -114,15 +115,38 @@ def generate(
             "Repeatable. The set of names selects the checkpoint."
         ),
     ),
-    output: Path = typer.Option(
-        Path("generation_result.csv"), "--output", "-o", help="Output csv path."
+    output: Optional[Path] = typer.Option(
+        None,
+        "--output",
+        "-o",
+        help="Output csv path (defaults to generation_result.csv unless --json is set).",
     ),
     num_samples: int = typer.Option(
         100, "--num-samples", "-n", help="Samples generated per input molecule."
     ),
+    top_k: Optional[int] = typer.Option(
+        None, "--top-k", help="Cap returned candidates per input molecule."
+    ),
+    leaving_frag: Optional[str] = typer.Option(
+        None,
+        "--leaving-frag",
+        help="Pin a leaving fragment SMILES (e.g. '[*]c1ccccn1'). Requires --atom-idx.",
+    ),
+    atom_idx: Optional[int] = typer.Option(
+        None,
+        "--atom-idx",
+        help="Atom index inside --leaving-frag (see 'deepbioisostere inspect').",
+    ),
+    json_output: bool = typer.Option(
+        False,
+        "--json",
+        help="Emit structured JSON (with baseline properties and deltas) to stdout.",
+    ),
     device: str = typer.Option("cpu", help="Torch device, e.g. cpu or cuda:0."),
     batch_size: int = typer.Option(512, help="Batch size."),
-    num_cores: int = typer.Option(4, help="Dataloader worker processes."),
+    num_cores: int = typer.Option(
+        0, help="Dataloader/worker processes (0 runs in-process to keep RAM low)."
+    ),
     new_frag_type: str = typer.Option(
         "all", help="Insertion fragment split: train, val, test or all."
     ),
@@ -159,6 +183,12 @@ def generate(
         raise _fail(
             "No targets. Pass at least one --target/-t, e.g. -t mw=0 -t logp=-1."
         )
+    if (leaving_frag is None) != (atom_idx is None):
+        raise _fail("Pass both --leaving-frag and --atom-idx together.")
+    if leaving_frag is not None and len(inputs) != 1:
+        raise _fail("--leaving-frag requires exactly one input molecule.")
+    if top_k is not None and top_k < 1:
+        raise _fail("--top-k must be >= 1.")
 
     targets = _parse_targets(target)
     properties = sorted(targets)
@@ -166,8 +196,20 @@ def generate(
     from .assets import AssetError
     from .conditioning import Conditioner
     from .generate import Generator
+    from .inspect import enrich_with_deltas, format_generation_records, inspect_molecule
     from .model import DeepBioisostere
     from .utils import set_seed
+
+    # Validate SMILES upfront before paying model/fragment-library load cost.
+    inspected: list[dict] = []
+    for smi in inputs:
+        try:
+            info_dict = inspect_molecule(smi)
+        except ValueError as exc:
+            raise _fail(str(exc)) from None
+        if not info_dict["can_modify"]:
+            raise _fail(f"Cannot modify {smi!r}: {info_dict['reason']}")
+        inspected.append(info_dict)
 
     if seed is not None:
         set_seed(seed)
@@ -199,13 +241,54 @@ def generate(
     except AssetError as exc:
         raise _fail(str(exc)) from None
 
-    result = generator.generate([(smi, dict(targets)) for smi in inputs])
-    output.parent.mkdir(parents=True, exist_ok=True)
-    result.to_csv(output, index=False)
-    typer.secho(
-        f"Wrote {len(result)} generated molecules to {output}",
-        fg=typer.colors.GREEN,
-    )
+    if leaving_frag is not None and atom_idx is not None:
+        result = generator.generate_with_leaving_frag(
+            [(inputs[0], leaving_frag, atom_idx, dict(targets))]
+        )
+    else:
+        result = generator.generate([(smi, dict(targets)) for smi in inputs])
+
+    if top_k is not None and not result.empty:
+        result = (
+            result.groupby("INPUT-MOL-IDX", sort=False, group_keys=False)
+            .head(top_k)
+            .reset_index(drop=True)
+        )
+
+    csv_path = output
+    if csv_path is None and not json_output:
+        csv_path = Path("generation_result.csv")
+
+    if csv_path is not None:
+        csv_path.parent.mkdir(parents=True, exist_ok=True)
+        enrich_with_deltas(result).to_csv(csv_path, index=False)
+        if not json_output:
+            typer.secho(
+                f"Wrote {len(result)} generated molecules to {csv_path}",
+                fg=typer.colors.GREEN,
+            )
+
+    if json_output:
+        payload = {
+            "inputs": [
+                {
+                    "smiles": item["smiles"],
+                    "canonical_smiles": item["canonical_smiles"],
+                    "properties": item["properties"],
+                }
+                for item in inspected
+            ],
+            "targets": targets,
+            "mode": "pinned_leaving_fragment" if leaving_frag else "autonomous",
+            "num_generated": len(result),
+            "candidates": format_generation_records(result),
+        }
+        if leaving_frag is not None:
+            payload["leaving_fragment"] = leaving_frag
+            payload["atom_idx"] = atom_idx
+        if csv_path is not None:
+            payload["output_csv"] = str(csv_path)
+        typer.echo(json.dumps(payload, indent=2))
 
 
 @app.command()
@@ -381,6 +464,69 @@ def train(
     # duplicate them here: train_path_setting() allocates a fresh numbered run
     # directory on every call, so calling it twice would create two.
     train_main(args)
+
+
+@app.command()
+def inspect(
+    smiles: str = typer.Option(..., "--smiles", "-s", help="Input molecule SMILES."),
+    json_output: bool = typer.Option(
+        False, "--json", help="Emit structured JSON to stdout."
+    ),
+) -> None:
+    """Inspect a molecule's baseline properties and replaceable BRICS fragments."""
+    from .inspect import inspect_molecule
+
+    try:
+        result = inspect_molecule(smiles)
+    except ValueError as exc:
+        raise _fail(str(exc)) from None
+
+    if json_output:
+        typer.echo(json.dumps(result, indent=2))
+        return
+
+    props = result["properties"]
+    typer.echo(f"canonical SMILES : {result['canonical_smiles']}")
+    typer.echo(
+        f"properties       : logP={props['logp']:.3f}  MW={props['mw']:.2f}  "
+        f"QED={props['qed']:.3f}  SA={props['sa']:.3f}"
+    )
+    if not result["can_modify"]:
+        typer.secho(f"modifiable       : no ({result['reason']})", fg=typer.colors.YELLOW)
+        return
+
+    typer.echo(f"fragments        : {result['num_replaceable_fragments']} replaceable")
+    for frag in result["fragments"]:
+        anchor_str = (
+            f"{frag['anchor_atom_idx']:<3d}"
+            if frag["anchor_atom_idx"] is not None
+            else "n/a"
+        )
+        typer.echo(
+            f"  anchor={anchor_str} atoms={frag['num_heavy_atoms']:<2d} "
+            f"attach={frag['num_attachments']}  {frag['fragment_smiles']}"
+        )
+
+
+@app.command()
+def mcp(
+    transport: str = typer.Option(
+        "stdio",
+        help="MCP transport: 'stdio' (local agents) or 'streamable-http' (remote).",
+    ),
+    host: str = typer.Option("127.0.0.1", help="Bind host for HTTP transport."),
+    port: int = typer.Option(8000, help="Bind port for HTTP transport."),
+) -> None:
+    """Start the DeepBioisostere MCP server for AI agents."""
+    try:
+        from .mcp_server import run_server
+    except ImportError as exc:
+        raise _fail(
+            f"MCP dependencies are not installed ({exc}). "
+            'Install them with: pip install "deepbioisostere[mcp]"'
+        ) from None
+
+    run_server(transport=transport, host=host, port=port)
 
 
 @app.command()

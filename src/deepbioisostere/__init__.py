@@ -39,6 +39,9 @@ __all__ = [
     "calc_QED",
     "calc_SAscore",
     "calc_logP",
+    "compute_properties",
+    "enrich_with_deltas",
+    "inspect_molecule",
     "resolve_checkpoint",
     "resolve_fragment_library",
     "__version__",
@@ -65,6 +68,9 @@ _LAZY_EXPORTS = {
     "calc_QED": "property",
     "calc_SAscore": "property",
     "calc_logP": "property",
+    "compute_properties": "inspect",
+    "enrich_with_deltas": "inspect",
+    "inspect_molecule": "inspect",
 }
 
 if TYPE_CHECKING:  # give type checkers and IDEs the real symbols
@@ -72,6 +78,7 @@ if TYPE_CHECKING:  # give type checkers and IDEs the real symbols
     from .baseline_generator import BaselineGenerator
     from .conditioning import Conditioner
     from .generate import Generator
+    from .inspect import compute_properties, enrich_with_deltas, inspect_molecule
     from .model import DeepBioisostere
     from .property import PROPERTIES, calc_logP, calc_Mw, calc_QED, calc_SAscore
 

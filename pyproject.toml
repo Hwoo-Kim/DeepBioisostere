@@ -53,6 +53,16 @@ dependencies = [
     "typer>=0.12",
 ]
 
+[project.optional-dependencies]
+mcp = [
+    "mcp>=2.0",
+]
+app = [
+    "gradio>=5.20",
+    "mcp>=2.0",
+    "pillow>=10.0",
+]
+
 [project.urls]
 Homepage = "https://mseok.github.io/DeepBioisostere/"
 Repository = "https://github.com/Hwoo-Kim/DeepBioisostere"
@@ -61,6 +71,7 @@ Dataset = "https://doi.org/10.5281/zenodo.20603082"
 
 [project.scripts]
 deepbioisostere = "deepbioisostere.cli:main"
+deepbioisostere-mcp = "deepbioisostere.mcp_server:main"
 
 [dependency-groups]
 dev = [

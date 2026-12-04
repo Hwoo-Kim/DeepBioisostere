@@ -106,7 +106,10 @@ class Generator:
         # Fragment library dataset
         self.logger("Loading the fragment library...")
         frags_lib_dataset = FragmentLibrary.get_insertion_frag_library(
-            processed_frag_dir, new_frag_type, with_maskings=False, num_cores=num_cores
+            processed_frag_dir,
+            new_frag_type,
+            with_maskings=False,
+            num_cores=max(1, num_cores),
         )
         self.frag_lib_size = len(frags_lib_dataset)
         self.frags_smis = frags_lib_dataset.frags_smis
@@ -1020,17 +1023,20 @@ class Generator:
             # )
             selected_merge_plans.extend(corresponding_merge_plans)
 
-        # Generate molecules with multiprocessing
-        lock = Lock()
-        # Build tasks for a top-level picklable worker
+        # Generate molecules: run in-process for num_cores <= 1 to avoid
+        # fork() memory duplication and macOS/asyncio fork hazards.
         tasks = [
             (merge_plan, batch_idx, self.batch_size) for merge_plan in selected_merge_plans
         ]
-        ctx = mp.get_context("fork") if hasattr(mp, "get_context") else mp
-        with ctx.Pool(
-            processes=self.num_cores, initializer=init_pool, initargs=(lock,)
-        ) as p:
-            generation_results = p.map(brics_compose_worker, tasks)
+        if self.num_cores <= 1:
+            generation_results = [brics_compose_worker(task) for task in tasks]
+        else:
+            lock = Lock()
+            ctx = mp.get_context("fork") if hasattr(mp, "get_context") else mp
+            with ctx.Pool(
+                processes=self.num_cores, initializer=init_pool, initargs=(lock,)
+            ) as p:
+                generation_results = p.map(brics_compose_worker, tasks)
 
         # Filter out failed generations
         generation_results = [
@@ -1040,6 +1046,8 @@ class Generator:
             and len(row) == len(GEN_COLUMNS) + 1
             and row[2]
         ]
+        if not generation_results:
+            return pd.DataFrame(columns=GEN_COLUMNS)
 
         # Merge the generated results into one pandas dataframe
         result_df = pd.DataFrame(

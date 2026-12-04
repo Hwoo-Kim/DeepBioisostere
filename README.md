@@ -21,6 +21,7 @@ pre-established substitution rules.
 - [Quick start](#quick-start)
 - [Model weights and fragment library](#model-weights-and-fragment-library)
 - [Command line interface](#command-line-interface)
+- [AI agents (MCP, Skills & Remote Space)](#ai-agents-mcp-skills--remote-space)
 - [Python API](#python-api)
 - [Training](#training)
 - [Building the training data (MMPA)](#building-the-training-data-mmpa)
@@ -206,7 +207,9 @@ good default; 8 has been measured at 51 GB RSS and can exhaust `/dev/shm`.
 ## Command line interface
 
 ```
-deepbioisostere generate            Generate bioisosteric replacements
+deepbioisostere generate            Generate bioisosteric replacements (CSV or --json)
+deepbioisostere inspect             Inspect baseline properties and replaceable BRICS fragments
+deepbioisostere mcp                 Run the local/remote MCP server for AI agents
 deepbioisostere train               Train a model
 deepbioisostere download            Pre-fetch assets into the local cache
 deepbioisostere info                Show asset locations and available checkpoints
@@ -217,10 +220,82 @@ deepbioisostere fragment-library prepare
 Every command takes `-h`. `python -m deepbioisostere` is equivalent to the
 `deepbioisostere` script.
 
+Inspect replaceable BRICS fragments and run site-pinned or JSON generation:
+
+```bash
+deepbioisostere inspect -s "Cc1ccc2cnc(N(C)CCc3ccccn3)nc2c1" --json
+
+deepbioisostere generate \
+  -s "Cc1ccc2cnc(N(C)CCc3ccccn3)nc2c1" \
+  -t mw=0 -t logp=-1 \
+  --leaving-frag "[*]c1ccccn1" --atom-idx 12 \
+  -n 20 --top-k 10 --json
+```
+
 Multiple inputs, from a file:
 
 ```bash
-deepbioisostere generate -i molecules.smi -t qed=0.1 -t sa=-0.5 -n 200 --device cuda:0
+deepbioisostere generate -i molecules.smi -t qed=0.1 -t sa=-0.5 -n 200 --device cuda:0 --num-cores 2
+```
+
+## AI agents (MCP, Skills & Remote Space)
+
+DeepBioisostere ships three agent-ready interfaces so both local and remote AI
+agents can run bioisosteric optimization without reloading the 140,096-fragment
+library on every step.
+
+### 1. Local MCP server (recommended for proprietary compounds)
+
+Install the optional MCP dependency and start the warm server (keeps loaded
+checkpoints and fragment embeddings in memory across tool calls):
+
+```bash
+pip install "deepbioisostere[mcp]"
+deepbioisostere-mcp
+```
+
+Or configure Claude Desktop, Cursor, Codex, or Antigravity via `uvx`:
+
+```json
+{
+  "mcpServers": {
+    "deepbioisostere": {
+      "command": "uvx",
+      "args": ["--from", "deepbioisostere[mcp]", "deepbioisostere-mcp"]
+    }
+  }
+}
+```
+
+Exposed MCP tools:
+
+- `list_supported_objectives` — returns the 7 published property combinations and cache state
+- `inspect_molecule` — computes baseline `logP`, `MW`, `QED`, `SA` and lists replaceable BRICS fragments with `anchor_atom_idx`
+- `suggest_bioisosteres` — runs autonomous or site-pinned replacement and returns compact top-k JSON with property deltas (`deltas.*`)
+- `batch_optimize` — writes full enriched results to CSV and returns per-molecule top-k summaries
+
+For remote deployments over Streamable HTTP:
+
+```bash
+deepbioisostere-mcp --transport streamable-http --host 0.0.0.0 --port 8000
+```
+
+### 2. Agent Skill (`SKILL.md`)
+
+An open Agent Skill lives at [`skills/deepbioisostere/SKILL.md`](skills/deepbioisostere/SKILL.md).
+Drop it into your agent's skills directory (Claude Code, Codex, Antigravity,
+Cursor) so the agent knows the 7 supported property checkpoints, when to pin a
+leaving fragment, and how to interpret property deltas.
+
+### 3. Hosted Web UI + Remote MCP (zero local install)
+
+[`app.py`](app.py) launches a Gradio 5 interface with `mcp_server=True` ready
+for Hugging Face Spaces or Modal — giving medicinal chemists a browser UI and
+AI agents a zero-install Remote MCP endpoint from one deployment:
+
+```bash
+pip install "deepbioisostere[app]"
+python app.py
 ```
 
 ## Python API

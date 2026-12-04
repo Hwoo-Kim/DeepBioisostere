@@ -243,10 +243,12 @@ def generate(
 
     if leaving_frag is not None and atom_idx is not None:
         result = generator.generate_with_leaving_frag(
-            [(inputs[0], leaving_frag, atom_idx, dict(targets))]
+            [(inspected[0]["smiles"], leaving_frag, atom_idx, dict(targets))]
         )
     else:
-        result = generator.generate([(smi, dict(targets)) for smi in inputs])
+        result = generator.generate(
+            [(item["smiles"], dict(targets)) for item in inspected]
+        )
 
     if top_k is not None and not result.empty:
         result = (
@@ -272,8 +274,10 @@ def generate(
         payload = {
             "inputs": [
                 {
+                    "query": item["query"],
                     "smiles": item["smiles"],
                     "canonical_smiles": item["canonical_smiles"],
+                    "resolved_from": item["resolved_from"],
                     "properties": item["properties"],
                 }
                 for item in inspected
@@ -486,6 +490,8 @@ def inspect(
         return
 
     props = result["properties"]
+    if result.get("resolved_from"):
+        typer.echo(f"resolved from    : {result['resolved_from']}")
     typer.echo(f"canonical SMILES : {result['canonical_smiles']}")
     typer.echo(
         f"properties       : logP={props['logp']:.3f}  MW={props['mw']:.2f}  "

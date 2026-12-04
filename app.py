@@ -22,7 +22,7 @@ import torch
 import uvicorn
 from fastapi import FastAPI
 from rdkit import Chem
-from rdkit.Chem import Draw
+from rdkit.Chem import Draw, FragmentMatcher
 
 from deepbioisostere.assets import AVAILABLE_PROPERTY_SETS
 from deepbioisostere.inspect import inspect_molecule as _inspect_molecule
@@ -32,6 +32,9 @@ from deepbioisostere.mcp_server import suggest_bioisosteres_impl
 DEFAULT_SMILES = "Cc1ccc2cnc(N(C)CCc3ccccn3)nc2c1"
 OBJECTIVE_LABELS = [" + ".join(combo) for combo in AVAILABLE_PROPERTY_SETS]
 
+_LEAVING_COLOR = (0.68, 0.78, 1.0)
+_INSERTING_COLOR = (1.0, 0.72, 0.72)
+
 
 def _default_device() -> str:
     if env_device := os.environ.get("DEEPBIOISOSTERE_DEVICE"):
@@ -39,22 +42,104 @@ def _default_device() -> str:
     return "cuda:0" if torch.cuda.is_available() else "cpu"
 
 
-def _draw_mol_image(smiles: str):
+def _match_fragment_atoms_and_bonds(
+    mol: Chem.Mol, frag_smi: str | None, *, anchor_atom_idx: int | None = None
+) -> tuple[list[int], list[int]]:
+    """Return (atom_indices, bond_indices) in ``mol`` matching a BRICS fragment SMILES."""
+    if not frag_smi:
+        return [], []
+    frag_mol = Chem.MolFromSmiles(frag_smi)
+    if frag_mol is None:
+        return [], []
+
+    for atom in frag_mol.GetAtoms():
+        if atom.GetSymbol() == "*":
+            atom.SetIsotope(0)
+    clean_smi = Chem.MolToSmiles(frag_mol)
+    clean_mol = Chem.MolFromSmiles(clean_smi)
+    if clean_mol is None:
+        return [], []
+
+    dummy_idxs = {
+        atom.GetIdx() for atom in clean_mol.GetAtoms() if atom.GetSymbol() == "*"
+    }
+    matched_atoms: list[int] = []
+    matcher = FragmentMatcher.FragmentMatcher()
+    matcher.Init(clean_smi)
+    matches = matcher.GetMatches(mol)
+    if matches:
+        chosen = matches[0]
+        if anchor_atom_idx is not None:
+            for candidate in matches:
+                if (
+                    anchor_atom_idx in candidate
+                    and candidate.index(anchor_atom_idx) not in dummy_idxs
+                ):
+                    chosen = candidate
+                    break
+        matched_atoms = sorted(
+            atom_i for pos, atom_i in enumerate(chosen) if pos not in dummy_idxs
+        )
+
+    if not matched_atoms:
+        core = Chem.DeleteSubstructs(clean_mol, Chem.MolFromSmarts("[#0]"))
+        if core is not None and core.GetNumAtoms() > 0:
+            sub_match = mol.GetSubstructMatch(core)
+            if sub_match:
+                matched_atoms = sorted(sub_match)
+
+    atom_set = set(matched_atoms)
+    matched_bonds = [
+        bond.GetIdx()
+        for bond in mol.GetBonds()
+        if bond.GetBeginAtomIdx() in atom_set and bond.GetEndAtomIdx() in atom_set
+    ]
+    return matched_atoms, matched_bonds
+
+
+def _draw_mol_image(
+    smiles: str,
+    *,
+    highlight_frag: str | None = None,
+    anchor_atom_idx: int | None = None,
+    highlight_color: tuple[float, float, float] = _LEAVING_COLOR,
+    legend: str = "",
+):
     mol = Chem.MolFromSmiles(smiles)
     if mol is None:
         return None
-    return Draw.MolToImage(mol, size=(360, 260))
+    atoms, bonds = _match_fragment_atoms_and_bonds(
+        mol, highlight_frag, anchor_atom_idx=anchor_atom_idx
+    )
+    opts = Draw.MolDrawOptions()
+    opts.setHighlightColour(highlight_color)
+    opts.fillHighlights = True
+    return Draw.MolToImage(
+        mol,
+        size=(440, 260),
+        legend=legend,
+        highlightAtoms=atoms,
+        highlightBonds=bonds,
+        options=opts,
+    )
 
 
 def _draw_candidates_grid(candidates: list[dict[str, Any]]):
     mols = []
     legends = []
+    hl_atoms: list[list[int]] = []
+    hl_bonds: list[list[int]] = []
     for idx, cand in enumerate(candidates[:12], start=1):
         mol = Chem.MolFromSmiles(cand["smiles"])
         if mol is None:
             continue
+        atoms, bonds = _match_fragment_atoms_and_bonds(
+            mol, cand.get("inserting_fragment")
+        )
         d = cand["deltas"]
         mols.append(mol)
+        hl_atoms.append(atoms)
+        hl_bonds.append(bonds)
         legends.append(
             f"#{idx} p={cand['probability']:.3f} | "
             f"dLogP={d['logp']:+.2f} dMW={d['mw']:+.1f} "
@@ -62,8 +147,17 @@ def _draw_candidates_grid(candidates: list[dict[str, Any]]):
         )
     if not mols:
         return None
+    opts = Draw.MolDrawOptions()
+    opts.setHighlightColour(_INSERTING_COLOR)
+    opts.fillHighlights = True
     return Draw.MolsToGridImage(
-        mols, molsPerRow=3, subImgSize=(320, 240), legends=legends
+        mols,
+        molsPerRow=3,
+        subImgSize=(340, 250),
+        legends=legends,
+        highlightAtomLists=hl_atoms,
+        highlightBondLists=hl_bonds,
+        drawOptions=opts,
     )
 
 
@@ -77,7 +171,14 @@ def inspect_compound(smiles: str | None) -> tuple[Any, dict[str, Any], pd.DataFr
     except ValueError as exc:
         raise gr.Error(str(exc)) from None
 
-    img = _draw_mol_image(info["canonical_smiles"])
+    props = info["properties"]
+    img = _draw_mol_image(
+        info["canonical_smiles"],
+        legend=(
+            f"logP={props['logp']:.2f}  MW={props['mw']:.1f}  "
+            f"QED={props['qed']:.2f}  SA={props['sa']:.2f}"
+        ),
+    )
     frag_rows = [
         {
             "fragment_smiles": f["fragment_smiles"],
@@ -109,7 +210,7 @@ def run_bioisosteric_replacement(
     leaving_frag: str | None = "",
     atom_idx_text: str | None = "",
     seed_text: str | None = "",
-) -> tuple[Any, pd.DataFrame, str]:
+) -> tuple[Any, str, Any, pd.DataFrame, str]:
     """Generate bioisosteric analogs toward the selected property objective and target deltas."""
     cleaned_smiles = (smiles or "").strip()
     if not cleaned_smiles:
@@ -131,11 +232,15 @@ def run_bioisosteric_replacement(
     try:
         pinned_idx = int(raw_atom_idx) if raw_atom_idx else None
     except ValueError:
-        raise gr.Error(f"Anchor atom index must be an integer, got {raw_atom_idx!r}.") from None
+        raise gr.Error(
+            f"Anchor atom index must be an integer, got {raw_atom_idx!r}."
+        ) from None
     try:
         seed = int(raw_seed) if raw_seed else None
     except ValueError:
-        raise gr.Error(f"Random seed must be an integer, got {raw_seed!r}.") from None
+        raise gr.Error(
+            f"Random seed must be an integer, got {raw_seed!r}."
+        ) from None
 
     try:
         result = suggest_bioisosteres_impl(
@@ -152,6 +257,48 @@ def run_bioisosteric_replacement(
         raise gr.Error(str(exc)) from None
 
     candidates = result["candidates"]
+    inp = result["input"]
+    in_props = inp["properties"]
+
+    # Highlight the pinned leaving fragment, or the top #1 analog's replaced fragment on the input.
+    hl_leaving = pinned_frag or (
+        candidates[0]["leaving_fragment"] if candidates else None
+    )
+    leaving_note = (
+        f"Pinned leaving fragment: `{pinned_frag}` (atom {pinned_idx})"
+        if pinned_frag
+        else (
+            f"Top #1 replaced fragment (blue): `{hl_leaving}`"
+            if hl_leaving
+            else "No replacement fragment"
+        )
+    )
+    input_img = _draw_mol_image(
+        inp["canonical_smiles"],
+        highlight_frag=hl_leaving,
+        anchor_atom_idx=pinned_idx,
+        highlight_color=_LEAVING_COLOR,
+        legend=(
+            f"Input | logP={in_props['logp']:.2f} MW={in_props['mw']:.1f} "
+            f"QED={in_props['qed']:.2f} SA={in_props['sa']:.2f}"
+        ),
+    )
+    resolved_line = (
+        f"**Resolved from:** `{inp['resolved_from']}`  \n"
+        if inp.get("resolved_from")
+        else ""
+    )
+    input_summary_md = (
+        f"{resolved_line}"
+        f"**Input SMILES:** `{inp['canonical_smiles']}`\n\n"
+        f"**Baseline:** `logP = {in_props['logp']:.3f}` · "
+        f"`MW = {in_props['mw']:.2f}` · "
+        f"`QED = {in_props['qed']:.3f}` · "
+        f"`SA = {in_props['sa']:.3f}`\n\n"
+        f"**Highlight guide:** Blue on input = replaced fragment ({leaving_note}); "
+        f"Coral on analogs below = newly inserted bioisostere."
+    )
+
     grid = _draw_candidates_grid(candidates)
     rows = [
         {
@@ -170,7 +317,7 @@ def run_bioisosteric_replacement(
         }
         for c in candidates
     ]
-    return grid, pd.DataFrame(rows), json.dumps(result, indent=2)
+    return input_img, input_summary_md, grid, pd.DataFrame(rows), json.dumps(result, indent=2)
 
 
 def build_demo() -> gr.Blocks:
@@ -188,7 +335,19 @@ def build_demo() -> gr.Blocks:
             with gr.Row():
                 with gr.Column(scale=1):
                     smiles_in = gr.Textbox(
-                        label="Input SMILES", value=DEFAULT_SMILES
+                        label="Input SMILES, drug name, or ChEMBL ID",
+                        value=DEFAULT_SMILES,
+                        placeholder="e.g. ensitrelvir, imatinib, CHEMBL5434005, or SMILES",
+                    )
+                    gr.Examples(
+                        examples=[
+                            [DEFAULT_SMILES],
+                            ["ensitrelvir"],
+                            ["CHEMBL5434005"],
+                            ["imatinib"],
+                        ],
+                        inputs=[smiles_in],
+                        label="Quick examples (SMILES, drug name, or ChEMBL ID)",
                     )
                     objective_in = gr.Dropdown(
                         label="Property objective (published checkpoints)",
@@ -226,7 +385,18 @@ def build_demo() -> gr.Blocks:
                     run_btn = gr.Button("Generate Bioisosteres", variant="primary")
 
                 with gr.Column(scale=2):
-                    grid_out = gr.Image(label="Top proposed analogs", type="pil")
+                    with gr.Row():
+                        input_mol_out = gr.Image(
+                            label="Input molecule (blue = replaced fragment)",
+                            type="pil",
+                        )
+                        input_summary_out = gr.Markdown(
+                            value="*Click **Generate Bioisosteres** to view the input structure, baseline properties, and highlighted bioisosteric replacements.*"
+                        )
+                    grid_out = gr.Image(
+                        label="Top proposed analogs (coral = newly inserted bioisostere)",
+                        type="pil",
+                    )
                     table_out = gr.Dataframe(label="Generated analogs and deltas")
                     json_out = gr.Code(label="Structured JSON", language="json")
 
@@ -243,14 +413,22 @@ def build_demo() -> gr.Blocks:
                     atom_idx_in,
                     seed_in,
                 ],
-                outputs=[grid_out, table_out, json_out],
+                outputs=[
+                    input_mol_out,
+                    input_summary_out,
+                    grid_out,
+                    table_out,
+                    json_out,
+                ],
                 api_name="suggest_bioisosteres",
             )
 
         with gr.Tab("Inspect Molecule & BRICS Fragments"):
             with gr.Row():
                 inspect_smiles_in = gr.Textbox(
-                    label="Input SMILES", value=DEFAULT_SMILES
+                    label="Input SMILES, drug name, or ChEMBL ID",
+                    value=DEFAULT_SMILES,
+                    placeholder="e.g. ensitrelvir, imatinib, CHEMBL5434005, or SMILES",
                 )
                 inspect_btn = gr.Button("Inspect Molecule", variant="secondary")
             with gr.Row():

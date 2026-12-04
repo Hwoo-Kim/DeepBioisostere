@@ -196,6 +196,8 @@ def suggest_bioisosteres_impl(
     if not mol_info["can_modify"]:
         raise ValueError(f"Cannot modify {smiles!r}: {mol_info['reason']}")
 
+    resolved_smi = mol_info["smiles"]
+
     with _CACHE_LOCK:
         generator = _get_warm_generator(
             properties, device=device, new_frag_type=new_frag_type
@@ -206,16 +208,18 @@ def suggest_bioisosteres_impl(
                 set_seed(seed)
             if leaving_frag is not None and atom_idx is not None:
                 df = generator.generate_with_leaving_frag(
-                    [(smiles, leaving_frag, atom_idx, dict(normalized_targets))]
+                    [(resolved_smi, leaving_frag, atom_idx, dict(normalized_targets))]
                 )
             else:
-                df = generator.generate([(smiles, dict(normalized_targets))])
+                df = generator.generate([(resolved_smi, dict(normalized_targets))])
 
     candidates = format_generation_records(df, top_k=top_k)
     payload: dict[str, Any] = {
         "input": {
+            "query": mol_info["query"],
             "smiles": mol_info["smiles"],
             "canonical_smiles": mol_info["canonical_smiles"],
+            "resolved_from": mol_info["resolved_from"],
             "properties": mol_info["properties"],
         },
         "targets": normalized_targets,
@@ -331,7 +335,7 @@ def create_server() -> MCPServer:
 
     @server.tool()
     def inspect_molecule(smiles: str) -> dict[str, Any]:
-        """Validate a SMILES string, compute baseline logP/MW/QED/SA, and list replaceable BRICS fragments."""
+        """Validate a SMILES or resolve a drug name / ChEMBL ID, compute baseline logP/MW/QED/SA, and list replaceable BRICS fragments."""
         return inspect_molecule_impl(smiles)
 
     @server.tool()
@@ -348,7 +352,7 @@ def create_server() -> MCPServer:
         """Generate bioisosteric replacements for a molecule toward target property changes.
 
         Args:
-            smiles: Input molecule SMILES.
+            smiles: Input SMILES, drug/IUPAC name (e.g. 'ensitrelvir', 'imatinib'), or ChEMBL ID (e.g. 'CHEMBL5434005').
             targets: Mapping from property name ('logp', 'mw', 'qed', 'sa') to target delta,
                 e.g. {'mw': 0, 'logp': -1} or {'qed': 0.1, 'sa': -1.0}.
             num_samples: Candidate replacements to sample before ranking (default 20).

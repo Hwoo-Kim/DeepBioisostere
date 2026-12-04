@@ -289,9 +289,9 @@ leaving fragment, and how to interpret property deltas.
 
 ### 3. Hosted Web UI + Remote MCP (zero local install)
 
-[`app.py`](app.py) launches a Gradio 5 interface with `mcp_server=True` ready
-for Hugging Face Spaces or Modal — giving medicinal chemists a browser UI and
-AI agents a zero-install Remote MCP endpoint from one deployment:
+[`app.py`](app.py) serves a Gradio web UI at `/` and a native MCP 2.x
+Streamable HTTP endpoint at `/mcp` from one process sharing the same warm
+checkpoint cache — ready for Hugging Face Spaces or Modal:
 
 ```bash
 pip install "deepbioisostere[app]"

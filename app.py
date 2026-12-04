@@ -1,9 +1,7 @@
 """Interactive Gradio web app + Remote MCP server for DeepBioisostere.
 
-Deploy directly to Hugging Face Spaces (CPU Upgrade / ZeroGPU) or Modal.
-Launching with ``mcp_server=True`` exposes the inspection and bioisosteric
-replacement functions to both human chemists (browser UI) and AI agents
-(Remote MCP over SSE / Streamable HTTP) from a single deployment.
+Serves the browser UI at ``/`` and a native MCP 2.x Streamable HTTP endpoint
+at ``/mcp`` from one process sharing the same warm checkpoint/fragment cache.
 
 Run locally::
 
@@ -13,6 +11,7 @@ Run locally::
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 from typing import Any
@@ -20,11 +19,14 @@ from typing import Any
 import gradio as gr
 import pandas as pd
 import torch
+import uvicorn
+from fastapi import FastAPI
 from rdkit import Chem
 from rdkit.Chem import Draw
 
 from deepbioisostere.assets import AVAILABLE_PROPERTY_SETS
 from deepbioisostere.inspect import inspect_molecule as _inspect_molecule
+from deepbioisostere.mcp_server import mcp as _mcp_server
 from deepbioisostere.mcp_server import suggest_bioisosteres_impl
 
 DEFAULT_SMILES = "Cc1ccc2cnc(N(C)CCc3ccccn3)nc2c1"
@@ -65,9 +67,16 @@ def _draw_candidates_grid(candidates: list[dict[str, Any]]):
     )
 
 
-def inspect_compound(smiles: str) -> tuple[Any, dict[str, Any], pd.DataFrame]:
+def inspect_compound(smiles: str | None) -> tuple[Any, dict[str, Any], pd.DataFrame]:
     """Validate a SMILES string, compute baseline properties, and list replaceable BRICS fragments."""
-    info = _inspect_molecule(smiles.strip())
+    cleaned = (smiles or "").strip()
+    if not cleaned:
+        raise gr.Error("Please enter a SMILES string.")
+    try:
+        info = _inspect_molecule(cleaned)
+    except ValueError as exc:
+        raise gr.Error(str(exc)) from None
+
     img = _draw_mol_image(info["canonical_smiles"])
     frag_rows = [
         {
@@ -91,36 +100,56 @@ def inspect_compound(smiles: str) -> tuple[Any, dict[str, Any], pd.DataFrame]:
 
 
 def run_bioisosteric_replacement(
-    smiles: str,
-    objective: str,
-    delta_1: float,
-    delta_2: float,
+    smiles: str | None,
+    objective: str | None,
+    delta_1: float | None,
+    delta_2: float | None,
     num_samples: int = 20,
     top_k: int = 9,
-    leaving_frag: str = "",
-    atom_idx_text: str = "",
-    seed_text: str = "",
+    leaving_frag: str | None = "",
+    atom_idx_text: str | None = "",
+    seed_text: str | None = "",
 ) -> tuple[Any, pd.DataFrame, str]:
     """Generate bioisosteric analogs toward the selected property objective and target deltas."""
+    cleaned_smiles = (smiles or "").strip()
+    if not cleaned_smiles:
+        raise gr.Error("Please enter an input SMILES string.")
+    if not objective:
+        raise gr.Error("Please select a property objective.")
+    if delta_1 is None:
+        raise gr.Error("Please enter Target delta 1.")
+
     props = [p.strip().lower() for p in objective.split("+") if p.strip()]
     targets: dict[str, float] = {props[0]: float(delta_1)}
     if len(props) > 1:
-        targets[props[1]] = float(delta_2)
+        targets[props[1]] = 0.0 if delta_2 is None else float(delta_2)
 
-    pinned_frag = leaving_frag.strip() or None
-    pinned_idx = int(atom_idx_text.strip()) if atom_idx_text.strip() else None
-    seed = int(seed_text.strip()) if seed_text.strip() else None
+    # Gradio 6 sends None for untouched empty Textbox inputs inside an Accordion.
+    pinned_frag = (leaving_frag or "").strip() or None
+    raw_atom_idx = (atom_idx_text or "").strip()
+    raw_seed = (seed_text or "").strip()
+    try:
+        pinned_idx = int(raw_atom_idx) if raw_atom_idx else None
+    except ValueError:
+        raise gr.Error(f"Anchor atom index must be an integer, got {raw_atom_idx!r}.") from None
+    try:
+        seed = int(raw_seed) if raw_seed else None
+    except ValueError:
+        raise gr.Error(f"Random seed must be an integer, got {raw_seed!r}.") from None
 
-    result = suggest_bioisosteres_impl(
-        smiles=smiles.strip(),
-        targets=targets,
-        num_samples=int(num_samples),
-        top_k=int(top_k),
-        leaving_frag=pinned_frag,
-        atom_idx=pinned_idx,
-        device=_default_device(),
-        seed=seed,
-    )
+    try:
+        result = suggest_bioisosteres_impl(
+            smiles=cleaned_smiles,
+            targets=targets,
+            num_samples=int(num_samples),
+            top_k=int(top_k),
+            leaving_frag=pinned_frag,
+            atom_idx=pinned_idx,
+            device=_default_device(),
+            seed=seed,
+        )
+    except ValueError as exc:
+        raise gr.Error(str(exc)) from None
 
     candidates = result["candidates"]
     grid = _draw_candidates_grid(candidates)
@@ -145,13 +174,14 @@ def run_bioisosteric_replacement(
 
 
 def build_demo() -> gr.Blocks:
-    """Build the Gradio Blocks application (browser UI + Remote MCP server)."""
+    """Build the Gradio Blocks browser UI."""
     with gr.Blocks(title="DeepBioisostere") as demo:
         gr.Markdown(
             "# DeepBioisostere\n"
             "Autonomous bioisosteric replacement for multi-property optimization in drug design "
             "(*Nature Communications*, 2026). "
-            "Available interactively below and as a Remote MCP server for AI agents."
+            "First generation loads the 140,096-fragment cache (~20-30s on CPU); subsequent runs reuse it in memory. "
+            "Remote MCP endpoint is served at `/mcp`."
         )
 
         with gr.Tab("Bioisosteric Replacement"):
@@ -184,12 +214,15 @@ def build_demo() -> gr.Blocks:
                     ):
                         leaving_in = gr.Textbox(
                             label="Leaving fragment SMILES (from Inspect tab)",
+                            value="",
                             placeholder="[*]c1ccccn1",
                         )
                         atom_idx_in = gr.Textbox(
-                            label="Anchor atom index", placeholder="12"
+                            label="Anchor atom index", value="", placeholder="12"
                         )
-                        seed_in = gr.Textbox(label="Random seed", placeholder="42")
+                        seed_in = gr.Textbox(
+                            label="Random seed", value="", placeholder="42"
+                        )
                     run_btn = gr.Button("Generate Bioisosteres", variant="primary")
 
                 with gr.Column(scale=2):
@@ -235,6 +268,24 @@ def build_demo() -> gr.Blocks:
     return demo
 
 
-if __name__ == "__main__":
+def build_app() -> FastAPI:
+    """Create a FastAPI app serving Gradio UI at ``/`` and MCP 2.x HTTP at ``/mcp``."""
+    mcp_http = _mcp_server.streamable_http_app(streamable_http_path="/")
+
+    @contextlib.asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        async with _mcp_server.session_manager.run():
+            yield
+
+    fastapi_app = FastAPI(title="DeepBioisostere", lifespan=lifespan)
+    fastapi_app.mount("/mcp", mcp_http)
     demo = build_demo()
-    demo.launch(mcp_server=True)
+    return gr.mount_gradio_app(fastapi_app, demo, path="/")
+
+
+if __name__ == "__main__":
+    host = os.environ.get("GRADIO_SERVER_NAME", "127.0.0.1")
+    port = int(os.environ.get("GRADIO_SERVER_PORT", os.environ.get("PORT", "7860")))
+    print(f"DeepBioisostere UI  : http://{host}:{port}/")
+    print(f"DeepBioisostere MCP : http://{host}:{port}/mcp")
+    uvicorn.run(build_app(), host=host, port=port)

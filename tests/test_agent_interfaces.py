@@ -218,3 +218,56 @@ class TestMcpServer:
                     assert insp_data["num_replaceable_fragments"] > 0
 
         asyncio.run(_run())
+
+
+class TestGradioApp:
+    def test_optional_none_inputs_do_not_crash_with_attribute_error(self, monkeypatch):
+        """Regression test: Gradio 6 sends None for untouched empty Textboxes."""
+        pytest.importorskip("gradio")
+        import sys
+        from pathlib import Path
+
+        repo_root = str(Path(__file__).resolve().parents[1])
+        if repo_root not in sys.path:
+            sys.path.insert(0, repo_root)
+        import app as gradio_app
+
+        captured: dict = {}
+
+        def _fake_suggest(**kwargs):
+            captured.update(kwargs)
+            return {
+                "input": {
+                    "smiles": kwargs["smiles"],
+                    "canonical_smiles": kwargs["smiles"],
+                    "properties": {"logp": 3.0, "mw": 278.0, "qed": 0.7, "sa": 2.3},
+                },
+                "targets": kwargs["targets"],
+                "mode": "autonomous",
+                "num_generated": 1,
+                "candidates": [
+                    {
+                        "input_smiles": kwargs["smiles"],
+                        "smiles": kwargs["smiles"],
+                        "leaving_fragment": "[14*]c1ccccn1",
+                        "inserting_fragment": "[14*]c1cccnc1",
+                        "probability": 0.5,
+                        "properties": {"logp": 2.1, "mw": 278.0, "qed": 0.8, "sa": 2.2},
+                        "deltas": {"logp": -0.9, "mw": 0.0, "qed": 0.1, "sa": -0.1},
+                    }
+                ],
+            }
+
+        monkeypatch.setattr(gradio_app, "suggest_bioisosteres_impl", _fake_suggest)
+        grid, df, raw_json = gradio_app.run_bioisosteric_replacement(
+            SAMPLE_SMILES, "logp + mw", -1.0, 0.0, 20, 9, None, None, None
+        )
+        assert grid is not None
+        assert len(df) == 1
+        assert json.loads(raw_json)["num_generated"] == 1
+        assert captured["leaving_frag"] is None
+        assert captured["atom_idx"] is None
+        assert captured["seed"] is None
+
+        fastapi_app = gradio_app.build_app()
+        assert fastapi_app is not None

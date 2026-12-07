@@ -106,6 +106,7 @@ packages = ["src/deepbioisostere"]
 # downloaded from Hugging Face on first use, never bundled.
 include = [
     "src/deepbioisostere",
+    "skills/deepbioisostere/SKILL.md",
     "README.md",
     "LICENSE",
     "pyproject.toml",

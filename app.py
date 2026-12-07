@@ -26,8 +26,7 @@ from rdkit.Chem import Draw, FragmentMatcher
 
 from deepbioisostere.assets import AVAILABLE_PROPERTY_SETS
 from deepbioisostere.inspect import inspect_molecule as _inspect_molecule
-from deepbioisostere.mcp_server import mcp as _mcp_server
-from deepbioisostere.mcp_server import suggest_bioisosteres_impl
+from deepbioisostere.mcp_server import create_server, suggest_bioisosteres_impl
 
 DEFAULT_SMILES = "Cc1ccc2cnc(N(C)CCc3ccccn3)nc2c1"
 OBJECTIVE_LABELS = [" + ".join(combo) for combo in AVAILABLE_PROPERTY_SETS]
@@ -446,13 +445,18 @@ def build_demo() -> gr.Blocks:
     return demo
 
 
-def build_app() -> FastAPI:
-    """Create a FastAPI app serving Gradio UI at ``/`` and MCP 2.x HTTP at ``/mcp``."""
-    mcp_http = _mcp_server.streamable_http_app(streamable_http_path="/")
+def build_app(*, host: str = "127.0.0.1") -> FastAPI:
+    """Create a FastAPI app serving Gradio UI at ``/`` and hardened MCP 2.x HTTP at ``/mcp``."""
+    http_mcp = create_server(
+        allow_file_output=False,
+        expose_local_paths=False,
+        locked_device=_default_device(),
+    )
+    mcp_http = http_mcp.streamable_http_app(streamable_http_path="/", host=host)
 
     @contextlib.asynccontextmanager
     async def lifespan(_app: FastAPI):
-        async with _mcp_server.session_manager.run():
+        async with http_mcp.session_manager.run():
             yield
 
     fastapi_app = FastAPI(title="DeepBioisostere", lifespan=lifespan)
@@ -466,4 +470,4 @@ if __name__ == "__main__":
     port = int(os.environ.get("GRADIO_SERVER_PORT", os.environ.get("PORT", "7860")))
     print(f"DeepBioisostere UI  : http://{host}:{port}/")
     print(f"DeepBioisostere MCP : http://{host}:{port}/mcp")
-    uvicorn.run(build_app(), host=host, port=port)
+    uvicorn.run(build_app(host=host), host=host, port=port)

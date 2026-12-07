@@ -17,10 +17,15 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import gc
 import logging
+import math
+import os
+import re
 import sys
 import threading
 import time
+from collections import OrderedDict
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -40,7 +45,15 @@ __all__ = ["create_server", "main", "mcp", "run_server"]
 
 _logger = logging.getLogger("deepbioisostere.mcp")
 _CACHE_LOCK = threading.Lock()
-_GENERATOR_CACHE: dict[tuple[tuple[str, ...], str, str, bool], Generator] = {}
+_GENERATOR_CACHE: OrderedDict[tuple[tuple[str, ...], str, str, bool], Generator] = (
+    OrderedDict()
+)
+
+MAX_NUM_SAMPLES = 500
+MAX_TOP_K = 200
+MAX_BATCH_SIZE = 100
+VALID_FRAG_TYPES = ("all", "train", "val", "test")
+_DEVICE_RE = re.compile(r"^(?:cpu|mps|cuda(?::\d+)?)$")
 
 PROPERTY_DESCRIPTIONS: dict[str, dict[str, Any]] = {
     "logp": {
@@ -84,7 +97,12 @@ def _validate_targets(targets: dict[str, float]) -> dict[str, float]:
             "targets must not be empty. Supported combinations: "
             + ", ".join("+".join(combo) for combo in AVAILABLE_PROPERTY_SETS)
         )
-    normalized = {k.strip().lower(): float(v) for k, v in targets.items()}
+    normalized: dict[str, float] = {}
+    for k, v in targets.items():
+        val = float(v)
+        if not math.isfinite(val):
+            raise ValueError(f"Target value for {k!r} must be a finite number.")
+        normalized[k.strip().lower()] = val
     unknown = [k for k in normalized if k not in VALID_PROPERTIES]
     if unknown:
         raise ValueError(
@@ -101,6 +119,90 @@ def _validate_targets(targets: dict[str, float]) -> dict[str, float]:
     return normalized
 
 
+def _validate_device(device: str) -> str:
+    """Validate and normalize a Torch device string before loading or caching."""
+    cleaned = device.strip().lower()
+    if not _DEVICE_RE.match(cleaned):
+        raise ValueError(
+            f"Unsupported device {device!r}. Use 'cpu', 'mps', 'cuda', or 'cuda:<index>'."
+        )
+    if cleaned == "cuda":
+        cleaned = "cuda:0"
+    if cleaned.startswith("cuda"):
+        import torch
+
+        if not torch.cuda.is_available():
+            raise ValueError(f"Requested device {cleaned!r}, but CUDA is not available.")
+        idx = int(cleaned.split(":", 1)[1])
+        if idx >= torch.cuda.device_count():
+            raise ValueError(
+                f"Requested device {cleaned!r}, but only {torch.cuda.device_count()} CUDA device(s) exist."
+            )
+    elif cleaned == "mps":
+        import torch
+
+        if not (hasattr(torch.backends, "mps") and torch.backends.mps.is_available()):
+            raise ValueError("Requested device 'mps', but MPS is not available.")
+    return cleaned
+
+
+def _validate_frag_type(new_frag_type: str) -> str:
+    cleaned = new_frag_type.strip().lower()
+    if cleaned not in VALID_FRAG_TYPES:
+        raise ValueError(
+            f"Unsupported new_frag_type {new_frag_type!r}. "
+            f"Choose one of: {', '.join(VALID_FRAG_TYPES)}."
+        )
+    return cleaned
+
+
+def _max_cached_generators() -> int:
+    raw = os.environ.get("DEEPBIOISOSTERE_MAX_CACHED_MODELS", "2").strip()
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        return 2
+
+
+def _env_output_dir() -> Path | None:
+    raw = os.environ.get("DEEPBIOISOSTERE_MCP_OUTPUT_DIR", "").strip()
+    return Path(raw).expanduser().resolve() if raw else None
+
+
+def _resolve_output_csv(
+    output_csv: str | None,
+    *,
+    allow_file_output: bool,
+    output_dir: Path | None,
+) -> Path | None:
+    """Validate and resolve an optional CSV write target with HTTP sandbox guards."""
+    if output_csv is None:
+        return None
+    cleaned = output_csv.strip()
+    if not cleaned:
+        return None
+    if not allow_file_output and output_dir is None:
+        raise ValueError(
+            "Server-side output_csv writes are disabled in HTTP mode. "
+            "Omit output_csv to receive JSON summaries, or configure "
+            "DEEPBIOISOSTERE_MCP_OUTPUT_DIR on the server."
+        )
+    if output_dir is not None:
+        allowed_root = output_dir.expanduser().resolve()
+        candidate = Path(cleaned).expanduser()
+        if not candidate.is_absolute():
+            candidate = allowed_root / candidate
+        resolved = candidate.resolve()
+        if not resolved.is_relative_to(allowed_root) or resolved == allowed_root:
+            raise ValueError(
+                f"output_csv must stay inside the configured output directory ({allowed_root.name})."
+            )
+        if resolved.suffix.lower() != ".csv":
+            raise ValueError("output_csv must end with '.csv'.")
+        return resolved
+    return Path(cleaned).expanduser()
+
+
 def _get_warm_generator(
     properties: tuple[str, ...],
     *,
@@ -111,6 +213,7 @@ def _get_warm_generator(
     """Return a cached Generator for the requested checkpoint, loading on first use."""
     key = (properties, device, new_frag_type, ablation)
     if key in _GENERATOR_CACHE:
+        _GENERATOR_CACHE.move_to_end(key)
         return _GENERATOR_CACHE[key]
 
     from .conditioning import Conditioner
@@ -138,15 +241,19 @@ def _get_warm_generator(
             new_frag_type=new_frag_type,
             logger=_logger.info,
         )
+    max_cached = _max_cached_generators()
+    while len(_GENERATOR_CACHE) >= max_cached:
+        _GENERATOR_CACHE.popitem(last=False)
+        gc.collect()
     _GENERATOR_CACHE[key] = generator
     return generator
 
 
-def list_supported_objectives_impl() -> dict[str, Any]:
+def list_supported_objectives_impl(*, expose_local_paths: bool = True) -> dict[str, Any]:
     """Return supported property combinations, delta guidance, and cache status."""
     from . import __version__
 
-    return {
+    payload: dict[str, Any] = {
         "package_version": __version__,
         "properties": PROPERTY_DESCRIPTIONS,
         "supported_combinations": [list(combo) for combo in AVAILABLE_PROPERTY_SETS],
@@ -154,9 +261,11 @@ def list_supported_objectives_impl() -> dict[str, Any]:
             {"properties": list(k[0]), "device": k[1], "new_frag_type": k[2]}
             for k in _GENERATOR_CACHE
         ],
-        "cache_directory": str(default_cache_dir()),
         "huggingface_repo": hf_repo_id(),
     }
+    if expose_local_paths:
+        payload["cache_directory"] = str(default_cache_dir())
+    return payload
 
 
 def inspect_molecule_impl(smiles: str) -> dict[str, Any]:
@@ -179,14 +288,16 @@ def suggest_bioisosteres_impl(
     seed: int | None = None,
 ) -> dict[str, Any]:
     """Run autonomous or pinned-fragment bioisosteric replacement for one molecule."""
-    if num_samples < 1:
-        raise ValueError("num_samples must be >= 1.")
-    if top_k < 1:
-        raise ValueError("top_k must be >= 1.")
+    if num_samples < 1 or num_samples > MAX_NUM_SAMPLES:
+        raise ValueError(f"num_samples must be between 1 and {MAX_NUM_SAMPLES}.")
+    if top_k < 1 or top_k > MAX_TOP_K:
+        raise ValueError(f"top_k must be between 1 and {MAX_TOP_K}.")
     if (leaving_frag is None) != (atom_idx is None):
         raise ValueError("leaving_frag and atom_idx must both be provided or both None.")
 
     normalized_targets = _validate_targets(targets)
+    device = _validate_device(device)
+    new_frag_type = _validate_frag_type(new_frag_type)
     properties = tuple(sorted(normalized_targets))
 
     from .inspect import format_generation_records, inspect_molecule
@@ -242,22 +353,32 @@ def suggest_bioisosteres_impl(
 def batch_optimize_impl(
     smiles_list: list[str],
     targets: dict[str, float],
-    output_csv: str,
+    output_csv: str | None = None,
     num_samples: int = 50,
     top_k_per_mol: int = 5,
     device: str = "cpu",
     new_frag_type: str = "all",
     seed: int | None = None,
+    *,
+    allow_file_output: bool = True,
+    output_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Optimize a batch of molecules, write full CSV to disk, and return a compact summary."""
+    """Optimize a batch of molecules, optionally write CSV to disk, and return a compact summary."""
     if not smiles_list:
         raise ValueError("smiles_list must not be empty.")
-    if num_samples < 1:
-        raise ValueError("num_samples must be >= 1.")
-    if top_k_per_mol < 1:
-        raise ValueError("top_k_per_mol must be >= 1.")
+    if len(smiles_list) > MAX_BATCH_SIZE:
+        raise ValueError(f"smiles_list must contain at most {MAX_BATCH_SIZE} molecules.")
+    if num_samples < 1 or num_samples > MAX_NUM_SAMPLES:
+        raise ValueError(f"num_samples must be between 1 and {MAX_NUM_SAMPLES}.")
+    if top_k_per_mol < 1 or top_k_per_mol > MAX_TOP_K:
+        raise ValueError(f"top_k_per_mol must be between 1 and {MAX_TOP_K}.")
 
     normalized_targets = _validate_targets(targets)
+    device = _validate_device(device)
+    new_frag_type = _validate_frag_type(new_frag_type)
+    out_path = _resolve_output_csv(
+        output_csv, allow_file_output=allow_file_output, output_dir=output_dir
+    )
     properties = tuple(sorted(normalized_targets))
 
     from .inspect import enrich_with_deltas, format_generation_records, inspect_molecule
@@ -295,10 +416,10 @@ def batch_optimize_impl(
             )
     elapsed_s = round(time.perf_counter() - t0, 2)
 
-    enriched = enrich_with_deltas(df)
-    out_path = Path(output_csv).expanduser()
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    enriched.to_csv(out_path, index=False)
+    if out_path is not None:
+        enriched = enrich_with_deltas(df)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        enriched.to_csv(out_path, index=False)
 
     per_molecule: list[dict[str, Any]] = []
     for item in valid_inputs:
@@ -314,7 +435,7 @@ def batch_optimize_impl(
 
     return {
         "targets": normalized_targets,
-        "output_csv": str(out_path.resolve()),
+        "output_csv": str(out_path.resolve()) if out_path is not None else None,
         "cache_hit": cache_hit,
         "elapsed_seconds": elapsed_s,
         "total_inputs": len(smiles_list),
@@ -325,9 +446,16 @@ def batch_optimize_impl(
     }
 
 
-def create_server() -> MCPServer:
+def create_server(
+    *,
+    allow_file_output: bool = True,
+    output_dir: Path | None = None,
+    expose_local_paths: bool = True,
+    locked_device: str | None = None,
+) -> MCPServer:
     """Create and configure the DeepBioisostere MCPServer instance."""
     _configure_stderr_logging()
+    effective_output_dir = output_dir if output_dir is not None else _env_output_dir()
     server = MCPServer(
         "DeepBioisostere",
         instructions=(
@@ -349,7 +477,7 @@ def create_server() -> MCPServer:
     @server.tool()
     def list_supported_objectives() -> dict[str, Any]:
         """List supported property targets (7 trained combinations) and server cache state."""
-        return list_supported_objectives_impl()
+        return list_supported_objectives_impl(expose_local_paths=expose_local_paths)
 
     @server.tool()
     def inspect_molecule(smiles: str) -> dict[str, Any]:
@@ -378,11 +506,11 @@ def create_server() -> MCPServer:
             smiles: Input SMILES, drug/IUPAC name (e.g. 'ensitrelvir', 'imatinib'), or ChEMBL ID (e.g. 'CHEMBL5434005').
             targets: Mapping from property name ('logp', 'mw', 'qed', 'sa') to target delta,
                 e.g. {'mw': 0, 'logp': -1} or {'qed': 0.1, 'sa': -1.0}.
-            num_samples: Candidate replacements to sample before ranking (default 20).
-            top_k: Maximum top-ranked candidates returned in JSON (default 10).
+            num_samples: Candidate replacements to sample before ranking (1-500, default 20).
+            top_k: Maximum top-ranked candidates returned in JSON (1-200, default 10).
             leaving_frag: Optional leaving fragment SMILES from inspect_molecule to pin the site.
             atom_idx: Anchor atom index inside leaving_frag (required when leaving_frag is set).
-            device: Torch device ('cpu' or 'cuda:0').
+            device: Torch device ('cpu' or 'cuda:0'; ignored when server locks device in HTTP mode).
             seed: Optional random seed for reproducible sampling.
         """
         return suggest_bioisosteres_impl(
@@ -392,7 +520,7 @@ def create_server() -> MCPServer:
             top_k=top_k,
             leaving_frag=leaving_frag,
             atom_idx=atom_idx,
-            device=device,
+            device=locked_device or device,
             seed=seed,
         )
 
@@ -400,13 +528,16 @@ def create_server() -> MCPServer:
     def batch_optimize(
         smiles_list: list[str],
         targets: dict[str, float],
-        output_csv: str,
+        output_csv: str | None = None,
         num_samples: int = 50,
         top_k_per_mol: int = 5,
         device: str = "cpu",
         seed: int | None = None,
     ) -> dict[str, Any]:
-        """Optimize multiple molecules, write full enriched results to CSV, and return top-k previews.
+        """Optimize multiple molecules, optionally write enriched results to CSV, and return top-k previews.
+
+        In HTTP/remote mode, server-side CSV writes are disabled unless DEEPBIOISOSTERE_MCP_OUTPUT_DIR
+        is configured; omit output_csv to receive structured JSON summaries directly.
 
         Note: the first call for a given objective combination in a fresh session loads
         the ~713 MB fragment library and checkpoint (~20-30s on CPU); tell the user
@@ -418,8 +549,10 @@ def create_server() -> MCPServer:
             output_csv=output_csv,
             num_samples=num_samples,
             top_k_per_mol=top_k_per_mol,
-            device=device,
+            device=locked_device or device,
             seed=seed,
+            allow_file_output=allow_file_output,
+            output_dir=effective_output_dir,
         )
 
     return server
@@ -435,7 +568,15 @@ def run_server(
     if transport == "stdio":
         mcp.run(transport="stdio")
     elif transport == "streamable-http":
-        mcp.run(transport="streamable-http", host=host, port=port)
+        output_dir = _env_output_dir()
+        locked_device = os.environ.get("DEEPBIOISOSTERE_DEVICE") or None
+        http_server = create_server(
+            allow_file_output=output_dir is not None,
+            output_dir=output_dir,
+            expose_local_paths=False,
+            locked_device=locked_device,
+        )
+        http_server.run(transport="streamable-http", host=host, port=port)
     else:
         raise ValueError(
             f"Unsupported transport {transport!r}. Choose 'stdio' or 'streamable-http'."

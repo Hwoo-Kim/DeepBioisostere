@@ -287,11 +287,16 @@ Exposed MCP tools:
 - `batch_optimize` — writes full enriched results to CSV and returns per-molecule top-k summaries
 
 For persistent or remote deployments over Streamable HTTP (keeps the warm cache
-alive across client restarts):
+alive across client restarts; server-side CSV writes are disabled in HTTP mode
+unless `DEEPBIOISOSTERE_MCP_OUTPUT_DIR` is set to a sandbox directory):
 
 ```bash
 deepbioisostere-mcp --transport streamable-http --host 127.0.0.1 --port 8765
 ```
+
+For air-gapped or strictly proprietary workflows, set `DEEPBIOISOSTERE_OFFLINE=1`
+after pre-fetching assets with `deepbioisostere download --all` to disable all
+external PubChem/ChEMBL name lookups as well.
 
 ### 2. Open-source Agent Skill (`SKILL.md`)
 

@@ -75,6 +75,40 @@ class TestInspectMolecule:
         assert info["canonical_smiles"] == SAMPLE_SMILES
         assert info["can_modify"] is True
 
+    def test_malformed_smiles_never_leaks_to_external_lookup(self, monkeypatch):
+        import deepbioisostere.inspect as inspect_mod
+
+        called: list[str] = []
+
+        def _fake_lookup(query: str):
+            called.append(query)
+
+        monkeypatch.setattr(inspect_mod, "_lookup_external_name", _fake_lookup)
+        monkeypatch.delenv("DEEPBIOISOSTERE_OFFLINE", raising=False)
+
+        for typo_smiles in (
+            "Cc1ccc2cnc(N(C)CCc3ccccn3)nc2c",  # unclosed ring
+            "CC(=O)Oc1ccccc1C(=O",  # broken carbonyl
+            "[*]c1ccccn",  # broken fragment
+            "C[C@H](O",  # broken stereocenter
+            "CN(C)C#",  # dangling triple bond
+        ):
+            with pytest.raises(ValueError, match="Invalid SMILES"):
+                inspect_mod.resolve_molecule_input(typo_smiles)
+        assert called == [], f"Malformed SMILES leaked to external lookup: {called}"
+
+        # Embedded control characters and oversized queries are rejected locally.
+        for bad_ctrl in ("aspirin\x00", "aspirin\ninjection"):
+            with pytest.raises(ValueError, match="control characters"):
+                inspect_mod.resolve_molecule_input(bad_ctrl)
+        with pytest.raises(ValueError, match="too long"):
+            inspect_mod.resolve_molecule_input("a" * 2001)
+        assert called == []
+
+        # Non-HTTPS URLs are rejected inside _fetch_json.
+        with pytest.raises(ValueError, match="https://"):
+            inspect_mod._fetch_json("http://example.com/test.json")
+
     def test_no_brics_bond_reports_not_modifiable(self):
         info = inspect_molecule("c1ccccc1")  # benzene has no BRICS bonds
         assert info["can_modify"] is False
@@ -213,6 +247,84 @@ class TestMcpServer:
         by_name = {t.name: t for t in tools}
         assert "20-30s" in (by_name["suggest_bioisosteres"].description or "")
         assert "20-30s" in (by_name["batch_optimize"].description or "")
+
+    def test_mcp_security_guards_and_bounds(self, tmp_path):
+        mcp_mod = pytest.importorskip("deepbioisostere.mcp_server")
+
+        # HTTP mode omits host filesystem paths from list_supported_objectives.
+        http_objectives = mcp_mod.list_supported_objectives_impl(
+            expose_local_paths=False
+        )
+        assert "cache_directory" not in http_objectives
+        assert "cache_directory" in mcp_mod.list_supported_objectives_impl(
+            expose_local_paths=True
+        )
+
+        # HTTP mode blocks arbitrary server-side CSV writes unless output_dir is set.
+        with pytest.raises(ValueError, match="disabled in HTTP mode"):
+            mcp_mod._resolve_output_csv(
+                "/tmp/evil.csv", allow_file_output=False, output_dir=None
+            )
+        assert (
+            mcp_mod._resolve_output_csv(
+                None, allow_file_output=False, output_dir=None
+            )
+            is None
+        )
+
+        # Sandbox output_dir rejects path traversal and non-.csv extensions.
+        sandbox = tmp_path / "out"
+        sandbox.mkdir()
+        ok_path = mcp_mod._resolve_output_csv(
+            "run1/results.csv", allow_file_output=True, output_dir=sandbox
+        )
+        assert ok_path == (sandbox / "run1" / "results.csv").resolve()
+
+        with pytest.raises(ValueError, match="configured output directory"):
+            mcp_mod._resolve_output_csv(
+                "../escape.csv", allow_file_output=True, output_dir=sandbox
+            )
+        with pytest.raises(ValueError, match="configured output directory"):
+            mcp_mod._resolve_output_csv(
+                str(tmp_path / "outside.csv"),
+                allow_file_output=True,
+                output_dir=sandbox,
+            )
+        with pytest.raises(ValueError, match=r"\.csv"):
+            mcp_mod._resolve_output_csv(
+                "script.py", allow_file_output=True, output_dir=sandbox
+            )
+
+        # Numeric, batch-size, device, and fragment-type bounds.
+        with pytest.raises(ValueError, match="finite"):
+            mcp_mod.suggest_bioisosteres_impl(
+                SAMPLE_SMILES, targets={"logp": float("nan")}
+            )
+        with pytest.raises(ValueError, match="between 1 and"):
+            mcp_mod.suggest_bioisosteres_impl(
+                SAMPLE_SMILES,
+                targets={"logp": -1.0},
+                num_samples=mcp_mod.MAX_NUM_SAMPLES + 1,
+            )
+        with pytest.raises(ValueError, match="between 1 and"):
+            mcp_mod.suggest_bioisosteres_impl(
+                SAMPLE_SMILES,
+                targets={"logp": -1.0},
+                top_k=mcp_mod.MAX_TOP_K + 1,
+            )
+        with pytest.raises(ValueError, match="Unsupported device"):
+            mcp_mod.suggest_bioisosteres_impl(
+                SAMPLE_SMILES, targets={"logp": -1.0}, device="cuda:0;rm -rf /"
+            )
+        with pytest.raises(ValueError, match="Unsupported new_frag_type"):
+            mcp_mod.suggest_bioisosteres_impl(
+                SAMPLE_SMILES, targets={"logp": -1.0}, new_frag_type="evil"
+            )
+        with pytest.raises(ValueError, match="at most"):
+            mcp_mod.batch_optimize_impl(
+                [SAMPLE_SMILES] * (mcp_mod.MAX_BATCH_SIZE + 1),
+                targets={"logp": -1.0},
+            )
 
     def test_mcp_stdio_roundtrip(self):
         """Spawn the real deepbioisostere-mcp subprocess and call tools over stdio JSON-RPC."""

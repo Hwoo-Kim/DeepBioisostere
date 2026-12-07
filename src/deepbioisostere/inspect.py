@@ -30,15 +30,35 @@ __all__ = [
 
 _CHEMBL_ID_RE = re.compile(r"^CHEMBL\d+$", re.IGNORECASE)
 _NAME_RESOLVE_TIMEOUT_S = 8.0
+_MAX_QUERY_LEN = 2000
+_MAX_NAME_QUERY_LEN = 200
+_MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+# Tokens that indicate a malformed SMILES rather than a drug/IUPAC name, so typos
+# in proprietary SMILES never leak to public name-resolution APIs.
+_SMILES_HINT_RE = re.compile(
+    r"[=#@\\/*%]|\[[^\]]*[+\-@H*][^\]]*\]|[cnos][1-9]"
+)
+
+
+def _looks_like_smiles(query: str) -> bool:
+    """Return True if a non-whitespace query looks like SMILES syntax."""
+    return (not any(ch.isspace() for ch in query)) and bool(
+        _SMILES_HINT_RE.search(query)
+    )
 
 
 def _fetch_json(url: str) -> dict[str, Any] | None:
+    if not url.startswith("https://"):
+        raise ValueError(f"Only https:// URLs are permitted, got {url!r}.")
     req = Request(url, headers={"User-Agent": "deepbioisostere/1.0"})
     try:
         with urlopen(req, timeout=_NAME_RESOLVE_TIMEOUT_S) as resp:
             if resp.status != 200:
                 return None
-            return json.loads(resp.read().decode("utf-8"))
+            raw = resp.read(_MAX_RESPONSE_BYTES + 1)
+            if len(raw) > _MAX_RESPONSE_BYTES:
+                return None
+            return json.loads(raw.decode("utf-8"))
     except (URLError, TimeoutError, ValueError, OSError):
         return None
 
@@ -91,6 +111,8 @@ def resolve_molecule_input(
     cleaned = query.strip()
     if not cleaned:
         raise ValueError("Empty molecule input.")
+    if len(cleaned) > _MAX_QUERY_LEN or any(ord(ch) < 32 for ch in cleaned):
+        raise ValueError("Invalid molecule input (too long or contains control characters).")
 
     # Fast local SMILES parse first (no network call for valid SMILES).
     if Chem.MolFromSmiles(cleaned) is not None:
@@ -101,7 +123,12 @@ def resolve_molecule_input(
         "true",
         "yes",
     )
-    if allow_name_lookup and not offline:
+    if (
+        allow_name_lookup
+        and not offline
+        and len(cleaned) <= _MAX_NAME_QUERY_LEN
+        and not _looks_like_smiles(cleaned)
+    ):
         resolved = _lookup_external_name(cleaned)
         if resolved is not None:
             smi, source = resolved

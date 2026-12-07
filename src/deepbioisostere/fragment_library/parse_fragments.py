@@ -6,6 +6,7 @@ import os.path as op
 import pickle
 import shutil
 import tempfile
+import uuid
 from functools import partial
 from multiprocessing import cpu_count
 from pathlib import Path
@@ -43,20 +44,18 @@ def _directory_lock(lock_path: Path):
 
 
 def _atomic_pickle_dump(obj: object, target_path: Path) -> None:
-    """Write a pickle to a private sibling temp file and atomically replace target_path."""
-    fd, tmp_name = tempfile.mkstemp(
-        dir=target_path.parent,
-        prefix=f".{target_path.name}.",
-        suffix=".tmp",
+    """Write a pickle to a unique sibling temp file respecting umask, then atomically replace."""
+    tmp_path = (
+        target_path.parent
+        / f".{target_path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
     )
-    tmp_path = Path(tmp_name)
     try:
-        with os.fdopen(fd, "wb") as fw:
+        with open(tmp_path, "xb") as fw:
             pickle.dump(obj, fw)
             fw.flush()
             os.fsync(fw.fileno())
         os.replace(tmp_path, target_path)
-    except Exception:
+    except BaseException:
         with contextlib.suppress(OSError):
             tmp_path.unlink()
         raise
@@ -258,7 +257,13 @@ class FragLibProcessor:
         return True
 
     @classmethod
-    def process_frag_library(cls, frag_lib_dir: Path, num_cores: int):
+    def process_frag_library(
+        cls,
+        frag_lib_dir: Path,
+        num_cores: int,
+        *,
+        skip_if_present: bool = False,
+    ):
         """
         This method is to process already parsed fragment library csv file.
         Only the csv file would be provided since other tensor tiles are too large to be uploaded.
@@ -269,7 +274,11 @@ class FragLibProcessor:
         frag_brics_maskings_path = frag_lib_dir / "frag_brics_maskings.pkl"
 
         with _directory_lock(frag_lib_dir / ".prepare.lock"):
-            if frag_features_path.is_file() and frag_brics_maskings_path.is_file():
+            if (
+                skip_if_present
+                and frag_features_path.is_file()
+                and frag_brics_maskings_path.is_file()
+            ):
                 logger.info("Fragment library caches already exist in %s.", frag_lib_dir)
                 return
 

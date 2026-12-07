@@ -285,7 +285,7 @@ Exposed MCP tools:
 - `list_supported_objectives` — returns the 7 published property combinations and cache state
 - `inspect_molecule` — validates a SMILES locally (or resolves a public drug name / ChEMBL ID when `resolve_name=true`), computes baseline `logP`, `MW`, `QED`, `SA`, and lists replaceable BRICS fragments with `anchor_atom_idx` and `pinnable`
 - `suggest_bioisosteres` — runs autonomous or site-pinned replacement and returns compact top-k JSON with property deltas (`deltas.*`)
-- `batch_optimize` — optimizes up to 100 molecules (total samples ≤ 2,000), optionally writes enriched `.csv` results when `output_csv` is given, and returns per-molecule top-k summaries
+- `batch_optimize` — optimizes up to 100 molecules (total samples ≤ 2,000, total replaceable sites ≤ 500), optionally writes enriched `.csv` results when `output_csv` is given, and returns per-molecule top-k summaries
 
 For persistent or remote deployments over Streamable HTTP (keeps the warm cache
 alive across client restarts; server-side CSV writes are disabled in HTTP mode

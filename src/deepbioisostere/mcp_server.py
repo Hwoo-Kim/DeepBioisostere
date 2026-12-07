@@ -244,6 +244,8 @@ def _resolve_output_csv(
     cleaned = output_csv.strip()
     if not cleaned:
         return None
+    if "\x00" in cleaned:
+        raise ValueError("output_csv must not contain NUL bytes.")
     if not allow_file_output:
         raise ValueError(
             "Server-side output_csv writes are disabled in HTTP mode. "
@@ -257,6 +259,9 @@ def _resolve_output_csv(
 
     if output_dir is not None:
         allowed_root = output_dir.expanduser().resolve()
+        _check_ancestors_not_files(allowed_root)
+        if allowed_root.exists() and not allowed_root.is_dir():
+            raise ValueError("Configured output directory points to a non-directory file.")
         if not candidate.is_absolute():
             candidate = allowed_root / candidate
         # Resolve only the parent so final-component symlinks remain intact for O_NOFOLLOW.
@@ -291,6 +296,15 @@ def _open_sandbox_csv(out_path: Path, sandbox_root: Path) -> int:
     if not parts or any(p in ("", ".", "..") for p in parts):
         raise ValueError("Invalid sandbox output_csv path.")
 
+    allowed_root.mkdir(parents=True, exist_ok=True)
+    file_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        file_flags |= os.O_NOFOLLOW
+
+    if os.open not in os.supports_dir_fd or os.mkdir not in os.supports_dir_fd:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        return os.open(out_path, file_flags, 0o600)
+
     dir_flags = os.O_RDONLY
     if hasattr(os, "O_DIRECTORY"):
         dir_flags |= os.O_DIRECTORY
@@ -308,9 +322,6 @@ def _open_sandbox_csv(out_path: Path, sandbox_root: Path) -> int:
             os.close(cur_fd)
             cur_fd = next_fd
 
-        file_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-        if hasattr(os, "O_NOFOLLOW"):
-            file_flags |= os.O_NOFOLLOW
         return os.open(parts[-1], file_flags, 0o600, dir_fd=cur_fd)
     finally:
         os.close(cur_fd)
@@ -322,10 +333,12 @@ def _write_csv_safely(
     *,
     sandbox_root: Path | None,
 ) -> None:
-    """Write a CSV file without following a final symlink, enforcing exclusive dir_fd create in sandbox mode."""
+    """Write a CSV file without following a final symlink, cleaning up on write errors."""
+    created_in_sandbox = False
     try:
         if sandbox_root is not None:
             fd = _open_sandbox_csv(out_path, sandbox_root)
+            created_in_sandbox = True
         else:
             out_path.parent.mkdir(parents=True, exist_ok=True)
             flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
@@ -337,12 +350,22 @@ def _write_csv_safely(
             "output_csv already exists in the sandbox output directory; choose a fresh filename."
         ) from exc
     except OSError as exc:
-        _logger.warning("Failed to write output_csv %s: %s", out_path, exc)
+        _logger.warning("Failed to open output_csv %s: %s", out_path, exc)
         reason = exc.strerror or type(exc).__name__
         raise ValueError(f"Unable to write output_csv ({reason}).") from None
 
-    with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
-        df.to_csv(handle, index=False)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
+            df.to_csv(handle, index=False)
+    except OSError as exc:
+        if created_in_sandbox:
+            try:
+                out_path.unlink()
+            except OSError:
+                pass
+        _logger.warning("Failed while writing output_csv %s: %s", out_path, exc)
+        reason = exc.strerror or type(exc).__name__
+        raise ValueError(f"Unable to write output_csv ({reason}).") from None
 
 
 def _evict_oldest_generators(max_cached: int) -> None:
@@ -495,6 +518,12 @@ def suggest_bioisosteres_impl(
         resolved_smi = mol_info["smiles"]
         if leaving_frag is not None and atom_idx is not None:
             validate_leaving_fragment(resolved_smi, leaving_frag, atom_idx)
+        elif mol_info["num_replaceable_fragments"] > MAX_BATCH_TOTAL_SITES:
+            raise ValueError(
+                f"Molecule has {mol_info['num_replaceable_fragments']} replaceable sites, "
+                f"exceeding the autonomous scoring limit ({MAX_BATCH_TOTAL_SITES}); "
+                "pin a specific site with leaving_frag and atom_idx."
+            )
 
         t0 = time.perf_counter()
         with _INFERENCE_LOCK:
@@ -653,6 +682,12 @@ def batch_optimize_impl(
     output_csv_reported: str | None = None
     if out_path is not None:
         enriched = enrich_with_deltas(df)
+        if not enriched.empty and "INPUT-MOL-IDX" in enriched.columns:
+            idx_map = {
+                gen_idx: orig_idx
+                for gen_idx, (orig_idx, _) in enumerate(valid_inputs)
+            }
+            enriched["INPUT-MOL-IDX"] = enriched["INPUT-MOL-IDX"].map(idx_map)
         _write_csv_safely(enriched, out_path, sandbox_root=output_dir)
         if expose_local_paths:
             output_csv_reported = str(out_path)
@@ -884,7 +919,7 @@ def create_server(
         seed: int | None = None,
         resolve_name: bool = False,
     ) -> dict[str, Any]:
-        """Optimize multiple molecules (up to 100 inputs, total samples <= 2000), optionally write enriched results to a .csv file, and return top-k previews.
+        """Optimize multiple molecules (up to 100 inputs, total samples <= 2000, total replaceable sites <= 500), optionally write enriched results to a .csv file, and return top-k previews.
 
         In HTTP/remote mode, server-side CSV writes are disabled unless DEEPBIOISOSTERE_MCP_OUTPUT_DIR
         is configured; omit output_csv to receive structured JSON summaries directly.
@@ -941,6 +976,8 @@ def run_server(
         import uvicorn
 
         output_dir = _env_output_dir()
+        if output_dir is not None:
+            output_dir.mkdir(parents=True, exist_ok=True)
         http_server = create_server(
             allow_file_output=output_dir is not None,
             output_dir=output_dir,

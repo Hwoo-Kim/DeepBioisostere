@@ -848,7 +848,7 @@ class FragmentLibrary(Dataset):
             from .fragment_library.parse_fragments import FragLibProcessor
 
             FragLibProcessor.process_frag_library(
-                frag_lib_dir=data_dir, num_cores=num_cores
+                frag_lib_dir=data_dir, num_cores=num_cores, skip_if_present=True
             )
             logger.info("Fragment library parsing has been done.")
 

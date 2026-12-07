@@ -88,7 +88,7 @@ def _parse_targets(targets: list[str]) -> dict[str, float]:
     return parsed
 
 
-def _read_smiles_file(path: Path) -> list[str]:
+def _read_smiles_file(path: Path, *, resolve_name: bool = False) -> list[str]:
     if not path.is_file():
         raise _fail(f"Input file not found: {path}")
     smiles: list[str] = []
@@ -96,10 +96,16 @@ def _read_smiles_file(path: Path) -> list[str]:
         line = line.strip()
         if not line or line.startswith("#"):
             continue
-        # Accept a bare SMILES list, standard `.smi` (`SMILES name`), or first CSV/TSV column.
-        first = line.replace(",", " ").split()
-        if first:
-            smiles.append(first[0].strip())
+        if resolve_name:
+            # Preserve multi-word drug names (e.g. 'mefenamic acid'); split only on tab/comma.
+            first_col = line.replace("\t", ",").split(",")[0].strip()
+            if first_col:
+                smiles.append(first_col)
+        else:
+            # Accept a bare SMILES list, standard `.smi` (`SMILES name`), or first CSV/TSV column.
+            first = line.replace(",", " ").split()
+            if first:
+                smiles.append(first[0].strip())
     return smiles
 
 
@@ -189,7 +195,7 @@ def generate(
     _setup_logging(quiet)
     inputs = list(smiles)
     if input_file is not None:
-        inputs.extend(_read_smiles_file(input_file))
+        inputs.extend(_read_smiles_file(input_file, resolve_name=resolve_name))
     if not inputs:
         raise _fail("No input molecules. Pass --smiles/-s or --input/-i.")
     if not target:

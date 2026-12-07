@@ -77,8 +77,8 @@ def _match_fragment_atoms_and_bonds(
     matcher.Init(clean_smi)
     matches = matcher.GetMatches(mol)
     if matches:
-        chosen = matches[0]
         if anchor_atom_idx is not None:
+            chosen = matches[0]
             for candidate in matches:
                 if (
                     anchor_atom_idx in candidate
@@ -86,16 +86,32 @@ def _match_fragment_atoms_and_bonds(
                 ):
                     chosen = candidate
                     break
-        matched_atoms = sorted(
-            atom_i for pos, atom_i in enumerate(chosen) if pos not in dummy_idxs
-        )
+            matched_atoms = sorted(
+                atom_i for pos, atom_i in enumerate(chosen) if pos not in dummy_idxs
+            )
+        else:
+            distinct_sets = {
+                tuple(
+                    sorted(
+                        atom_i
+                        for pos, atom_i in enumerate(candidate)
+                        if pos not in dummy_idxs
+                    )
+                )
+                for candidate in matches
+            }
+            if len(distinct_sets) == 1:
+                matched_atoms = list(next(iter(distinct_sets)))
+            else:
+                return [], []
 
     if not matched_atoms:
         core = Chem.DeleteSubstructs(clean_mol, Chem.MolFromSmarts("[#0]"))
         if core is not None and core.GetNumAtoms() > 0:
-            sub_match = mol.GetSubstructMatch(core)
-            if sub_match:
-                matched_atoms = sorted(sub_match)
+            sub_matches = mol.GetSubstructMatches(core)
+            distinct_sub = {tuple(sorted(m)) for m in sub_matches}
+            if len(distinct_sub) == 1:
+                matched_atoms = list(next(iter(distinct_sub)))
 
     atom_set = set(matched_atoms)
     matched_bonds = [

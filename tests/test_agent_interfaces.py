@@ -278,6 +278,7 @@ class TestCliAgentCommands:
         assert "does not match" in res.output
 
     def test_mcp_invalid_transport_exits_cleanly(self):
+        pytest.importorskip("mcp")
         res = self.runner.invoke(app, ["mcp", "--transport", "bogus"])
         assert res.exit_code == 1
         assert "Unsupported transport" in res.output
@@ -288,6 +289,13 @@ class TestCliAgentCommands:
         smi_file = tmp_path / "compounds.smi"
         smi_file.write_text(f"# header\n{SAMPLE_SMILES} cpd-1\nCC(=O)O,cpd-2\n")
         assert _read_smiles_file(smi_file) == [SAMPLE_SMILES, "CC(=O)O"]
+
+        names_file = tmp_path / "names.txt"
+        names_file.write_text("mefenamic acid\nsodium valproate,salt\n")
+        assert _read_smiles_file(names_file, resolve_name=True) == [
+            "mefenamic acid",
+            "sodium valproate",
+        ]
 
         res_nan = self.runner.invoke(
             app, ["generate", "-s", SAMPLE_SMILES, "-t", "mw=nan"]
@@ -331,6 +339,7 @@ class TestCliAgentCommands:
 
 class TestMcpServer:
     def test_mcp_validation_and_tool_registration(self):
+        pytest.importorskip("mcp")
         mcp_mod = pytest.importorskip("deepbioisostere.mcp_server")
 
         objectives = mcp_mod.list_supported_objectives_impl()
@@ -371,6 +380,7 @@ class TestMcpServer:
         assert "20-30s" in (by_name["batch_optimize"].description or "")
 
     def test_mcp_security_guards_and_bounds(self, tmp_path, monkeypatch):
+        pytest.importorskip("mcp")
         mcp_mod = pytest.importorskip("deepbioisostere.mcp_server")
 
         # HTTP mode omits host filesystem paths from list_supported_objectives.
@@ -409,7 +419,35 @@ class TestMcpServer:
                 str(dir_csv), allow_file_output=True, output_dir=None
             )
 
-        # Sandbox output_dir rejects path traversal, non-.csv, symlinks, file ancestors, and overwrites.
+        # Sandbox output_dir rejects path traversal, NUL bytes, non-.csv, symlinks, file ancestors, and overwrites.
+        with pytest.raises(ValueError, match="NUL"):
+            mcp_mod._resolve_output_csv(
+                "bad\x00name.csv", allow_file_output=True, output_dir=sandbox
+            )
+
+        # Missing sandbox root is created automatically on write instead of failing post-inference.
+        fresh_sandbox = tmp_path / "new_sandbox"
+        fresh_csv = mcp_mod._resolve_output_csv(
+            "sub/results.csv", allow_file_output=True, output_dir=fresh_sandbox
+        )
+        assert fresh_csv is not None
+        mcp_mod._write_csv_safely(
+            pd.DataFrame({"a": [1]}), fresh_csv, sandbox_root=fresh_sandbox
+        )
+        assert fresh_csv.is_file()
+
+        # Failed CSV write inside sandbox cleans up the partial file and returns a sanitized ValueError.
+        class _BrokenDF:
+            def to_csv(self, *_args, **_kwargs):
+                raise OSError(28, "No space left on device")
+
+        enospc_path = fresh_sandbox / "enospc.csv"
+        with pytest.raises(ValueError, match="Unable to write output_csv"):
+            mcp_mod._write_csv_safely(
+                _BrokenDF(), enospc_path, sandbox_root=fresh_sandbox
+            )
+        assert not enospc_path.exists()
+
         ok_path = mcp_mod._resolve_output_csv(
             "run1/results.csv", allow_file_output=True, output_dir=sandbox
         )
@@ -679,13 +717,20 @@ class TestGradioApp:
                 SAMPLE_SMILES, "logp + mw", -1.0, 0.0, 20, 9
             )
 
-        # Verify changed-fragment highlighting locates real atoms/bonds on the analog.
+        # Verify changed-fragment highlighting locates unique matches and suppresses ambiguous unanchored matches.
         from rdkit import Chem
 
         mol = Chem.MolFromSmiles(SAMPLE_SMILES)
         atoms, bonds = gradio_app._match_fragment_atoms_and_bonds(mol, "[14*]c1ccccn1")
         assert len(atoms) == 6
         assert len(bonds) == 6
+
+        ambig_mol = Chem.MolFromSmiles("CCOc1ccc(OCC)cc1C")
+        ambig_atoms, ambig_bonds = gradio_app._match_fragment_atoms_and_bonds(
+            ambig_mol, "[*]OCC"
+        )
+        assert ambig_atoms == []
+        assert ambig_bonds == []
 
         # Verify POST /mcp (slashless), POST /mcp/, DNS rebinding, and Bearer auth.
         monkeypatch.setenv("DEEPBIOISOSTERE_MCP_API_KEY", "test-secret-token")

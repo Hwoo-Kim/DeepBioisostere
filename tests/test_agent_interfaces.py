@@ -200,6 +200,8 @@ class TestMcpServer:
         import asyncio
 
         server = mcp_mod.create_server()
+        assert "warm_generators_loaded" in (server.instructions or "")
+        assert "20-30 seconds" in (server.instructions or "")
         tools = asyncio.run(server.list_tools())
         tool_names = sorted(t.name for t in tools)
         assert tool_names == [
@@ -208,6 +210,9 @@ class TestMcpServer:
             "list_supported_objectives",
             "suggest_bioisosteres",
         ]
+        by_name = {t.name: t for t in tools}
+        assert "20-30s" in (by_name["suggest_bioisosteres"].description or "")
+        assert "20-30s" in (by_name["batch_optimize"].description or "")
 
     def test_mcp_stdio_roundtrip(self):
         """Spawn the real deepbioisostere-mcp subprocess and call tools over stdio JSON-RPC."""

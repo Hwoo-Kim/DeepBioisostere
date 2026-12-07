@@ -9,7 +9,9 @@ Use DeepBioisostere to propose bioisosteric analogs that shift one or more molec
 
 ## Prefer MCP over repeated CLI calls
 
-Every standalone CLI invocation loads the 708 MB fragment library cache (~7 GB RAM) and embeds 140,096 fragments. Prefer the warm MCP server (`deepbioisostere-mcp`) whenever iterating across multiple compounds or property targets. Use the local MCP server for proprietary or unpublished compounds so structures never leave the user's machine.
+Every standalone CLI invocation loads the ~713 MB fragment library cache (~7 GB RAM) and embeds 140,096 fragments (~20–30 s on CPU). Prefer the warm MCP server (`deepbioisostere-mcp`) whenever iterating across multiple compounds or property targets. Use the local MCP server for proprietary or unpublished compounds so structures never leave the user's machine.
+
+**Session cold-start heads-up:** In local `stdio` mode, restarting the host client (Codex, Claude Desktop, Cursor) starts a fresh MCP subprocess, so the very first `suggest_bioisosteres` or `batch_optimize` call for an objective combination not yet listed in `list_supported_objectives().warm_generators_loaded` takes ~20–30 s on CPU (plus a one-time Hugging Face download if not yet cached). Briefly tell the user this before invoking a cold generation call, and note that follow-up calls in the same session reuse the warm cache (~0.1–1 s). To keep the cache warm across client restarts, run a persistent HTTP server (`deepbioisostere-mcp --transport streamable-http --port 8765`).
 
 ## Supported property combinations (7 published checkpoints)
 

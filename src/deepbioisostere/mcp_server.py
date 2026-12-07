@@ -20,6 +20,7 @@ import contextlib
 import logging
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -198,7 +199,9 @@ def suggest_bioisosteres_impl(
 
     resolved_smi = mol_info["smiles"]
 
+    t0 = time.perf_counter()
     with _CACHE_LOCK:
+        cache_hit = (properties, device, new_frag_type, False) in _GENERATOR_CACHE
         generator = _get_warm_generator(
             properties, device=device, new_frag_type=new_frag_type
         )
@@ -212,6 +215,7 @@ def suggest_bioisosteres_impl(
                 )
             else:
                 df = generator.generate([(resolved_smi, dict(normalized_targets))])
+    elapsed_s = round(time.perf_counter() - t0, 2)
 
     candidates = format_generation_records(df, top_k=top_k)
     payload: dict[str, Any] = {
@@ -224,6 +228,8 @@ def suggest_bioisosteres_impl(
         },
         "targets": normalized_targets,
         "mode": "pinned_leaving_fragment" if leaving_frag else "autonomous",
+        "cache_hit": cache_hit,
+        "elapsed_seconds": elapsed_s,
         "num_generated": len(df),
         "candidates": candidates,
     }
@@ -274,7 +280,9 @@ def batch_optimize_impl(
     if not valid_inputs:
         raise ValueError("No valid modifiable molecules in smiles_list.")
 
+    t0 = time.perf_counter()
     with _CACHE_LOCK:
+        cache_hit = (properties, device, new_frag_type, False) in _GENERATOR_CACHE
         generator = _get_warm_generator(
             properties, device=device, new_frag_type=new_frag_type
         )
@@ -285,6 +293,7 @@ def batch_optimize_impl(
             df = generator.generate(
                 [(item["smiles"], dict(normalized_targets)) for item in valid_inputs]
             )
+    elapsed_s = round(time.perf_counter() - t0, 2)
 
     enriched = enrich_with_deltas(df)
     out_path = Path(output_csv).expanduser()
@@ -306,6 +315,8 @@ def batch_optimize_impl(
     return {
         "targets": normalized_targets,
         "output_csv": str(out_path.resolve()),
+        "cache_hit": cache_hit,
+        "elapsed_seconds": elapsed_s,
         "total_inputs": len(smiles_list),
         "processed_inputs": len(valid_inputs),
         "skipped_inputs": skipped,
@@ -322,9 +333,16 @@ def create_server() -> MCPServer:
         instructions=(
             "Autonomous bioisosteric replacement for multi-property optimization "
             "in drug design. Call list_supported_objectives first to check valid "
-            "property combinations, inspect_molecule to view baseline properties "
-            "and replaceable BRICS fragments, and suggest_bioisosteres to propose "
-            "analogs with target property shifts."
+            "property combinations and warm_generators_loaded, inspect_molecule to "
+            "view baseline properties and replaceable BRICS fragments, and "
+            "suggest_bioisosteres to propose analogs with target property shifts. "
+            "UX note: before the first suggest_bioisosteres or batch_optimize call "
+            "for an objective combination not yet in warm_generators_loaded (such as "
+            "after restarting a stdio client), briefly inform the user that loading "
+            "the ~713 MB fragment library and model checkpoint into memory takes "
+            "~20-30 seconds on CPU (plus a one-time Hugging Face download if not "
+            "cached locally), while subsequent calls for the same objective "
+            "combination in the same session reuse the warm cache (~0.1-1s)."
         ),
     )
 
@@ -350,6 +368,11 @@ def create_server() -> MCPServer:
         seed: int | None = None,
     ) -> dict[str, Any]:
         """Generate bioisosteric replacements for a molecule toward target property changes.
+
+        Note: the first call for a given objective combination in a fresh session loads
+        the ~713 MB fragment library and checkpoint (~20-30s on CPU); tell the user
+        briefly before calling if that objective is not yet warm, as follow-up calls
+        reuse the in-memory cache (~0.1-1s).
 
         Args:
             smiles: Input SMILES, drug/IUPAC name (e.g. 'ensitrelvir', 'imatinib'), or ChEMBL ID (e.g. 'CHEMBL5434005').
@@ -383,7 +406,12 @@ def create_server() -> MCPServer:
         device: str = "cpu",
         seed: int | None = None,
     ) -> dict[str, Any]:
-        """Optimize multiple molecules, write full enriched results to CSV, and return top-k previews."""
+        """Optimize multiple molecules, write full enriched results to CSV, and return top-k previews.
+
+        Note: the first call for a given objective combination in a fresh session loads
+        the ~713 MB fragment library and checkpoint (~20-30s on CPU); tell the user
+        briefly before calling if that objective is not yet warm.
+        """
         return batch_optimize_impl(
             smiles_list=smiles_list,
             targets=targets,

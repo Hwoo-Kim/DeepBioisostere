@@ -58,10 +58,13 @@ _NO_REDIRECT_OPENER = build_opener(_NoRedirectHandler())
 
 
 def _looks_like_smiles(query: str) -> bool:
-    """Return True if a non-whitespace query looks like SMILES syntax."""
-    return (not any(ch.isspace() for ch in query)) and bool(
-        _SMILES_HINT_RE.search(query)
-    )
+    """Return True if a query looks like SMILES syntax or a labeled SMILES row."""
+    tokens = query.split()
+    if not tokens:
+        return False
+    if any(_SMILES_HINT_RE.search(tok) for tok in tokens):
+        return True
+    return len(tokens) > 1 and Chem.MolFromSmiles(tokens[0]) is not None
 
 
 def _fetch_json(url: str) -> dict[str, Any] | None:

@@ -110,13 +110,15 @@ class TestInspectMolecule:
                 inspect_mod.resolve_molecule_input(typo_smiles)
         assert called == [], f"Malformed SMILES leaked to external lookup: {called}"
 
-        # Even with opt-in allow_name_lookup=True, obvious SMILES tokens stay local.
+        # Even with opt-in allow_name_lookup=True, obvious SMILES tokens and labeled SMILES rows stay local.
         for token_smiles in (
             "Cc1ccc2cnc(N(C)CCc3ccccn3)nc2c",
             "CC(=O)Oc1ccccc1C(=O",
             "[*]c1ccccn",
             "C[C@H](O",
             "CN(C)C#",
+            "CCO INTERNAL-0003",
+            f"{SAMPLE_SMILES} INTERNAL-0001",
         ):
             with pytest.raises(ValueError, match="Invalid SMILES"):
                 inspect_mod.resolve_molecule_input(token_smiles, allow_name_lookup=True)
@@ -291,10 +293,17 @@ class TestCliAgentCommands:
         assert _read_smiles_file(smi_file) == [SAMPLE_SMILES, "CC(=O)O"]
 
         names_file = tmp_path / "names.txt"
-        names_file.write_text("mefenamic acid\nsodium valproate,salt\n")
+        names_file.write_text(
+            "mefenamic acid\nsodium valproate,salt\nCCOC(=O)C sample-7\n"
+        )
         assert _read_smiles_file(names_file, resolve_name=True) == [
             "mefenamic acid",
             "sodium valproate",
+            "CCOC(=O)C",
+        ]
+        assert _read_smiles_file(smi_file, resolve_name=True) == [
+            SAMPLE_SMILES,
+            "CC(=O)O",
         ]
 
         res_nan = self.runner.invoke(

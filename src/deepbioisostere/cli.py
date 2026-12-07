@@ -91,15 +91,26 @@ def _parse_targets(targets: list[str]) -> dict[str, float]:
 def _read_smiles_file(path: Path, *, resolve_name: bool = False) -> list[str]:
     if not path.is_file():
         raise _fail(f"Input file not found: {path}")
+    is_smi_file = path.suffix.lower() in (".smi", ".smiles")
+    chem_mod = None
+    if resolve_name and not is_smi_file:
+        from rdkit import Chem as chem_mod
+
     smiles: list[str] = []
     for line in path.read_text().splitlines():
         line = line.strip()
         if not line or line.startswith("#"):
             continue
-        if resolve_name:
-            # Preserve multi-word drug names (e.g. 'mefenamic acid'); split only on tab/comma.
+        if resolve_name and not is_smi_file:
+            # Preserve multi-word drug names (e.g. 'mefenamic acid'), while still
+            # stripping trailing sample IDs when the first token is already a SMILES.
             first_col = line.replace("\t", ",").split(",")[0].strip()
-            if first_col:
+            tokens = first_col.split()
+            if not tokens:
+                continue
+            if len(tokens) > 1 and chem_mod.MolFromSmiles(tokens[0]) is not None:
+                smiles.append(tokens[0])
+            else:
                 smiles.append(first_col)
         else:
             # Accept a bare SMILES list, standard `.smi` (`SMILES name`), or first CSV/TSV column.

@@ -288,22 +288,31 @@ def _resolve_output_csv(
     return target
 
 
-def _open_sandbox_csv(out_path: Path, sandbox_root: Path) -> int:
-    """Walk subdirectories relative to an open root fd with O_NOFOLLOW and O_EXCL."""
+def _open_sandbox_csv(out_path: Path, sandbox_root: Path) -> tuple[int, int, str]:
+    """Walk subdirectories relative to an open root fd with O_NOFOLLOW and O_EXCL.
+
+    Returns ``(file_fd, parent_dir_fd, filename)`` so callers can clean up
+    via ``os.unlink(filename, dir_fd=parent_dir_fd)`` if writing fails.
+    """
     allowed_root = sandbox_root.expanduser().resolve()
     rel = out_path.relative_to(allowed_root)
     parts = rel.parts
     if not parts or any(p in ("", ".", "..") for p in parts):
         raise ValueError("Invalid sandbox output_csv path.")
+    if (
+        os.open not in os.supports_dir_fd
+        or os.mkdir not in os.supports_dir_fd
+        or os.unlink not in os.supports_dir_fd
+    ):
+        raise ValueError(
+            "Sandbox output_csv writes require POSIX dir_fd support; "
+            "omit output_csv to receive JSON summaries."
+        )
 
     allowed_root.mkdir(parents=True, exist_ok=True)
     file_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
     if hasattr(os, "O_NOFOLLOW"):
         file_flags |= os.O_NOFOLLOW
-
-    if os.open not in os.supports_dir_fd or os.mkdir not in os.supports_dir_fd:
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        return os.open(out_path, file_flags, 0o600)
 
     dir_flags = os.O_RDONLY
     if hasattr(os, "O_DIRECTORY"):
@@ -322,9 +331,11 @@ def _open_sandbox_csv(out_path: Path, sandbox_root: Path) -> int:
             os.close(cur_fd)
             cur_fd = next_fd
 
-        return os.open(parts[-1], file_flags, 0o600, dir_fd=cur_fd)
-    finally:
+        file_fd = os.open(parts[-1], file_flags, 0o600, dir_fd=cur_fd)
+        return file_fd, cur_fd, parts[-1]
+    except BaseException:
         os.close(cur_fd)
+        raise
 
 
 def _write_csv_safely(
@@ -333,12 +344,12 @@ def _write_csv_safely(
     *,
     sandbox_root: Path | None,
 ) -> None:
-    """Write a CSV file without following a final symlink, cleaning up on write errors."""
-    created_in_sandbox = False
+    """Write a CSV file without following a final symlink, cleaning up via dir_fd on write errors."""
+    parent_fd: int | None = None
+    filename = out_path.name
     try:
         if sandbox_root is not None:
-            fd = _open_sandbox_csv(out_path, sandbox_root)
-            created_in_sandbox = True
+            fd, parent_fd, filename = _open_sandbox_csv(out_path, sandbox_root)
         else:
             out_path.parent.mkdir(parents=True, exist_ok=True)
             flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
@@ -358,14 +369,17 @@ def _write_csv_safely(
         with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
             df.to_csv(handle, index=False)
     except OSError as exc:
-        if created_in_sandbox:
+        if parent_fd is not None:
             try:
-                out_path.unlink()
+                os.unlink(filename, dir_fd=parent_fd)
             except OSError:
                 pass
         _logger.warning("Failed while writing output_csv %s: %s", out_path, exc)
         reason = exc.strerror or type(exc).__name__
         raise ValueError(f"Unable to write output_csv ({reason}).") from None
+    finally:
+        if parent_fd is not None:
+            os.close(parent_fd)
 
 
 def _evict_oldest_generators(max_cached: int) -> None:

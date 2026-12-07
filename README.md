@@ -288,9 +288,8 @@ Exposed MCP tools:
 - `batch_optimize` — optimizes up to 100 molecules (total samples ≤ 2,000, total replaceable sites ≤ 500), optionally writes enriched `.csv` results when `output_csv` is given, and returns per-molecule top-k summaries
 
 For persistent or remote deployments over Streamable HTTP (keeps the warm cache
-alive across client restarts; server-side CSV writes are disabled in HTTP mode
-unless `DEEPBIOISOSTERE_MCP_OUTPUT_DIR` is set to a sandbox directory; for
-non-loopback hosts, configure `DEEPBIOISOSTERE_MCP_ALLOWED_HOSTS` and
+alive across client restarts; server-side CSV writes are disabled in HTTP mode;
+for non-loopback hosts, configure `DEEPBIOISOSTERE_MCP_ALLOWED_HOSTS` and
 `DEEPBIOISOSTERE_MCP_API_KEY` or place behind an authenticating reverse proxy):
 
 ```bash

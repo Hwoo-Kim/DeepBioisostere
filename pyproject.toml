@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "deepbioisostere"
-version = "1.2.0"
+version = "1.2.1"
 description = "Autonomous bioisosteric replacement for multi-property optimization in drug design"
 readme = "README.md"
 license = { file = "LICENSE" }

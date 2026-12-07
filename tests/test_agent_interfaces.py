@@ -401,104 +401,48 @@ class TestMcpServer:
             expose_local_paths=True
         )
 
-        # allow_file_output=False blocks output_csv even if DEEPBIOISOSTERE_MCP_OUTPUT_DIR is set.
-        sandbox = tmp_path / "out"
-        sandbox.mkdir()
-        monkeypatch.setenv("DEEPBIOISOSTERE_MCP_OUTPUT_DIR", str(sandbox))
+        # HTTP mode unconditionally disables server-side CSV writes.
         with pytest.raises(ValueError, match="disabled in HTTP mode"):
-            mcp_mod._resolve_output_csv(
-                "results.csv", allow_file_output=False, output_dir=sandbox
-            )
-        assert (
-            mcp_mod._resolve_output_csv(
-                None, allow_file_output=False, output_dir=None
-            )
-            is None
-        )
+            mcp_mod._resolve_output_csv("results.csv", allow_file_output=False)
+        assert mcp_mod._resolve_output_csv(None, allow_file_output=False) is None
 
-        # Non-.csv files and directories are rejected in ALL modes (including stdio).
+        # Local stdio mode enforces .csv suffix, no NUL bytes, no symlinks, no directories/file ancestors.
+        with pytest.raises(ValueError, match="NUL"):
+            mcp_mod._resolve_output_csv("bad\x00name.csv", allow_file_output=True)
         with pytest.raises(ValueError, match=r"\.csv"):
             mcp_mod._resolve_output_csv(
-                str(tmp_path / ".bashrc"), allow_file_output=True, output_dir=None
+                str(tmp_path / ".bashrc"), allow_file_output=True
             )
         dir_csv = tmp_path / "dir.csv"
         dir_csv.mkdir()
         with pytest.raises(ValueError, match="directory"):
-            mcp_mod._resolve_output_csv(
-                str(dir_csv), allow_file_output=True, output_dir=None
-            )
+            mcp_mod._resolve_output_csv(str(dir_csv), allow_file_output=True)
 
-        # Sandbox output_dir rejects path traversal, NUL bytes, non-.csv, symlinks, file ancestors, and overwrites.
-        with pytest.raises(ValueError, match="NUL"):
-            mcp_mod._resolve_output_csv(
-                "bad\x00name.csv", allow_file_output=True, output_dir=sandbox
-            )
-
-        # Missing sandbox root is created automatically on write instead of failing post-inference.
-        fresh_sandbox = tmp_path / "new_sandbox"
-        fresh_csv = mcp_mod._resolve_output_csv(
-            "sub/results.csv", allow_file_output=True, output_dir=fresh_sandbox
-        )
-        assert fresh_csv is not None
-        mcp_mod._write_csv_safely(
-            pd.DataFrame({"a": [1]}), fresh_csv, sandbox_root=fresh_sandbox
-        )
-        assert fresh_csv.is_file()
-
-        # Failed CSV write inside sandbox cleans up the partial file and returns a sanitized ValueError.
-        class _BrokenDF:
-            def to_csv(self, *_args, **_kwargs):
-                raise OSError(28, "No space left on device")
-
-        enospc_path = fresh_sandbox / "enospc.csv"
-        with pytest.raises(ValueError, match="Unable to write output_csv"):
-            mcp_mod._write_csv_safely(
-                _BrokenDF(), enospc_path, sandbox_root=fresh_sandbox
-            )
-        assert not enospc_path.exists()
-
-        ok_path = mcp_mod._resolve_output_csv(
-            "run1/results.csv", allow_file_output=True, output_dir=sandbox
-        )
-        assert ok_path == (sandbox / "run1" / "results.csv")
-        mcp_mod._write_csv_safely(pd.DataFrame({"a": [1]}), ok_path, sandbox_root=sandbox)
-        assert ok_path.is_file()
-        with pytest.raises(ValueError, match="already exists"):
-            mcp_mod._write_csv_safely(
-                pd.DataFrame({"a": [2]}), ok_path, sandbox_root=sandbox
-            )
-
-        existing = sandbox / "taken.csv"
+        existing = tmp_path / "taken.csv"
         existing.write_text("a,b\n1,2\n")
-        with pytest.raises(ValueError, match="already exists"):
-            mcp_mod._resolve_output_csv(
-                "taken.csv", allow_file_output=True, output_dir=sandbox
-            )
         with pytest.raises(ValueError, match="non-directory"):
             mcp_mod._resolve_output_csv(
-                "taken.csv/sub.csv", allow_file_output=True, output_dir=sandbox
+                str(existing / "sub.csv"), allow_file_output=True
             )
         symlink_csv = tmp_path / "alias.csv"
         symlink_csv.symlink_to(existing)
         with pytest.raises(ValueError, match="symbolic link"):
-            mcp_mod._resolve_output_csv(
-                str(symlink_csv), allow_file_output=True, output_dir=None
-            )
+            mcp_mod._resolve_output_csv(str(symlink_csv), allow_file_output=True)
 
-        with pytest.raises(ValueError, match="configured output directory"):
-            mcp_mod._resolve_output_csv(
-                "../escape.csv", allow_file_output=True, output_dir=sandbox
-            )
-        with pytest.raises(ValueError, match="configured output directory"):
-            mcp_mod._resolve_output_csv(
-                str(tmp_path / "outside.csv"),
-                allow_file_output=True,
-                output_dir=sandbox,
-            )
-        with pytest.raises(ValueError, match=r"\.csv"):
-            mcp_mod._resolve_output_csv(
-                "script.py", allow_file_output=True, output_dir=sandbox
-            )
+        ok_path = mcp_mod._resolve_output_csv(
+            str(tmp_path / "run1" / "results.csv"), allow_file_output=True
+        )
+        assert ok_path == (tmp_path / "run1" / "results.csv").resolve()
+        mcp_mod._write_csv_safely(pd.DataFrame({"a": [1]}), ok_path)
+        assert ok_path.is_file()
+
+        # Write errors return sanitized ValueError without leaking host paths.
+        class _BrokenDF:
+            def to_csv(self, *_args, **_kwargs):
+                raise OSError(28, "No space left on device")
+
+        with pytest.raises(ValueError, match="Unable to write output_csv"):
+            mcp_mod._write_csv_safely(_BrokenDF(), tmp_path / "enospc.csv")
 
         # Numeric, seed, batch-size, total-work, device, and fragment-type bounds.
         with pytest.raises(ValueError, match="finite"):

@@ -51,13 +51,20 @@ def _default_device() -> str:
     return "cuda:0" if torch.cuda.is_available() else "cpu"
 
 
+def _unique_atom_set(matches: tuple[tuple[int, ...], ...], dummy_idxs: set[int]) -> list[int]:
+    """Return sorted non-dummy atoms when all matches identify one unique site."""
+    distinct = {
+        tuple(sorted(atom_i for pos, atom_i in enumerate(m) if pos not in dummy_idxs))
+        for m in matches
+    }
+    return list(next(iter(distinct))) if len(distinct) == 1 else []
+
+
 def _match_fragment_atoms_and_bonds(
     mol: Chem.Mol, frag_smi: str | None, *, anchor_atom_idx: int | None = None
 ) -> tuple[list[int], list[int]]:
     """Return (atom_indices, bond_indices) in ``mol`` matching a BRICS fragment SMILES."""
-    if not frag_smi:
-        return [], []
-    frag_mol = Chem.MolFromSmiles(frag_smi)
+    frag_mol = Chem.MolFromSmiles(frag_smi) if frag_smi else None
     if frag_mol is None:
         return [], []
 
@@ -69,49 +76,32 @@ def _match_fragment_atoms_and_bonds(
     if clean_mol is None:
         return [], []
 
-    dummy_idxs = {
-        atom.GetIdx() for atom in clean_mol.GetAtoms() if atom.GetSymbol() == "*"
-    }
-    matched_atoms: list[int] = []
+    dummy_idxs = {a.GetIdx() for a in clean_mol.GetAtoms() if a.GetSymbol() == "*"}
     matcher = FragmentMatcher.FragmentMatcher()
     matcher.Init(clean_smi)
     matches = matcher.GetMatches(mol)
-    if matches:
-        if anchor_atom_idx is not None:
-            chosen = matches[0]
-            for candidate in matches:
-                if (
-                    anchor_atom_idx in candidate
-                    and candidate.index(anchor_atom_idx) not in dummy_idxs
-                ):
-                    chosen = candidate
-                    break
-            matched_atoms = sorted(
-                atom_i for pos, atom_i in enumerate(chosen) if pos not in dummy_idxs
-            )
-        else:
-            distinct_sets = {
-                tuple(
-                    sorted(
-                        atom_i
-                        for pos, atom_i in enumerate(candidate)
-                        if pos not in dummy_idxs
-                    )
-                )
-                for candidate in matches
-            }
-            if len(distinct_sets) == 1:
-                matched_atoms = list(next(iter(distinct_sets)))
-            else:
-                return [], []
 
-    if not matched_atoms:
+    matched_atoms: list[int] = []
+    if matches and anchor_atom_idx is not None:
+        chosen = next(
+            (
+                m
+                for m in matches
+                if anchor_atom_idx in m and m.index(anchor_atom_idx) not in dummy_idxs
+            ),
+            matches[0],
+        )
+        matched_atoms = sorted(
+            atom_i for pos, atom_i in enumerate(chosen) if pos not in dummy_idxs
+        )
+    elif matches:
+        matched_atoms = _unique_atom_set(matches, dummy_idxs)
+        if not matched_atoms:
+            return [], []
+    else:
         core = Chem.DeleteSubstructs(clean_mol, Chem.MolFromSmarts("[#0]"))
         if core is not None and core.GetNumAtoms() > 0:
-            sub_matches = mol.GetSubstructMatches(core)
-            distinct_sub = {tuple(sorted(m)) for m in sub_matches}
-            if len(distinct_sub) == 1:
-                matched_atoms = list(next(iter(distinct_sub)))
+            matched_atoms = _unique_atom_set(mol.GetSubstructMatches(core), set())
 
     atom_set = set(matched_atoms)
     matched_bonds = [
@@ -229,6 +219,35 @@ def inspect_compound(
     return img, info, frag_df
 
 
+def _parse_optional_int(raw_text: str | None, label: str) -> int | None:
+    cleaned = (raw_text or "").strip()
+    if not cleaned:
+        return None
+    try:
+        return int(cleaned)
+    except ValueError:
+        raise gr.Error(f"{label} must be an integer, got {cleaned!r}.") from None
+
+
+def _parse_objective_targets(
+    objective: str | None, delta_1: float | None, delta_2: float | None
+) -> dict[str, float]:
+    if not objective:
+        raise gr.Error("Please select a property objective.")
+    if delta_1 is None:
+        raise gr.Error("Please enter Target delta 1.")
+    props = [p.strip().lower() for p in objective.split("+") if p.strip()]
+    if not props:
+        raise gr.Error(f"Invalid property objective: {objective!r}.")
+    try:
+        targets: dict[str, float] = {props[0]: float(delta_1)}
+        if len(props) > 1:
+            targets[props[1]] = 0.0 if delta_2 is None else float(delta_2)
+    except (TypeError, ValueError):
+        raise gr.Error("Target deltas must be valid numbers.") from None
+    return targets
+
+
 def run_bioisosteric_replacement(
     smiles: str | None,
     objective: str | None,
@@ -245,39 +264,14 @@ def run_bioisosteric_replacement(
     cleaned_smiles = (smiles or "").strip()
     if not cleaned_smiles:
         raise gr.Error("Please enter an input SMILES string.")
-    if not objective:
-        raise gr.Error("Please select a property objective.")
-    if delta_1 is None:
-        raise gr.Error("Please enter Target delta 1.")
     if num_samples is None or top_k is None:
         raise gr.Error("Please specify valid integer values for Samples and Top-k.")
 
-    props = [p.strip().lower() for p in objective.split("+") if p.strip()]
-    if not props:
-        raise gr.Error(f"Invalid property objective: {objective!r}.")
-    try:
-        targets: dict[str, float] = {props[0]: float(delta_1)}
-        if len(props) > 1:
-            targets[props[1]] = 0.0 if delta_2 is None else float(delta_2)
-    except (TypeError, ValueError):
-        raise gr.Error("Target deltas must be valid numbers.") from None
-
+    targets = _parse_objective_targets(objective, delta_1, delta_2)
     # Gradio 6 sends None for untouched empty Textbox inputs inside an Accordion.
     pinned_frag = (leaving_frag or "").strip() or None
-    raw_atom_idx = (atom_idx_text or "").strip()
-    raw_seed = (seed_text or "").strip()
-    try:
-        pinned_idx = int(raw_atom_idx) if raw_atom_idx else None
-    except ValueError:
-        raise gr.Error(
-            f"Anchor atom index must be an integer, got {raw_atom_idx!r}."
-        ) from None
-    try:
-        seed = int(raw_seed) if raw_seed else None
-    except ValueError:
-        raise gr.Error(
-            f"Random seed must be an integer, got {raw_seed!r}."
-        ) from None
+    pinned_idx = _parse_optional_int(atom_idx_text, "Anchor atom index")
+    seed = _parse_optional_int(seed_text, "Random seed")
 
     try:
         result = suggest_bioisosteres_impl(

@@ -88,6 +88,33 @@ def _fetch_json(url: str) -> dict[str, Any] | None:
         return None
 
 
+def _query_public_api(query: str) -> tuple[str, str] | None:
+    if _CHEMBL_ID_RE.match(query):
+        chembl_id = query.upper()
+        data = _fetch_json(
+            f"https://www.ebi.ac.uk/chembl/api/data/molecule/{chembl_id}.json"
+        )
+        smi = ((data or {}).get("molecule_structures") or {}).get("canonical_smiles")
+        return (smi, f"ChEMBL ({chembl_id})") if smi else None
+
+    data = _fetch_json(
+        "https://pubchem.ncbi.nlm.nih.gov/rest/pug/compound/name/"
+        f"{quote(query, safe='')}/property/"
+        "IsomericSMILES,CanonicalSMILES,ConnectivitySMILES/JSON"
+    )
+    props_list = ((data or {}).get("PropertyTable") or {}).get("Properties") or []
+    if not props_list:
+        return None
+    props = props_list[0]
+    smi = (
+        props.get("SMILES")
+        or props.get("IsomericSMILES")
+        or props.get("CanonicalSMILES")
+        or props.get("ConnectivitySMILES")
+    )
+    return (smi, f"PubChem ({query})") if smi else None
+
+
 def _lookup_external_name(query: str) -> tuple[str, str] | None:
     """Resolve a ChEMBL ID or drug/IUPAC name to (smiles, source_label) via public APIs."""
     if query in (".", ".."):
@@ -97,35 +124,7 @@ def _lookup_external_name(query: str) -> tuple[str, str] | None:
             _NAME_CACHE.move_to_end(query)
             return _NAME_CACHE[query]
 
-    result: tuple[str, str] | None = None
-    if _CHEMBL_ID_RE.match(query):
-        chembl_id = query.upper()
-        data = _fetch_json(
-            f"https://www.ebi.ac.uk/chembl/api/data/molecule/{chembl_id}.json"
-        )
-        if data:
-            smi = (data.get("molecule_structures") or {}).get("canonical_smiles")
-            if smi:
-                result = (smi, f"ChEMBL ({chembl_id})")
-    else:
-        data = _fetch_json(
-            "https://pubchem.ncbi.nlm.nih.gov/rest/pug/compound/name/"
-            f"{quote(query, safe='')}/property/"
-            "IsomericSMILES,CanonicalSMILES,ConnectivitySMILES/JSON"
-        )
-        if data:
-            props_list = (data.get("PropertyTable") or {}).get("Properties") or []
-            if props_list:
-                props = props_list[0]
-                smi = (
-                    props.get("SMILES")
-                    or props.get("IsomericSMILES")
-                    or props.get("CanonicalSMILES")
-                    or props.get("ConnectivitySMILES")
-                )
-                if smi:
-                    result = (smi, f"PubChem ({query})")
-
+    result = _query_public_api(query)
     # Cache only successful resolutions so transient network failures recover cleanly.
     if result is not None:
         with _NAME_CACHE_LOCK:

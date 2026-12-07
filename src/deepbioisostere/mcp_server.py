@@ -25,7 +25,6 @@ import re
 import sys
 import threading
 import time
-import uuid
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable
 from pathlib import Path
@@ -214,193 +213,55 @@ def _max_cached_generators() -> int:
         return 2
 
 
-def _env_output_dir() -> Path | None:
-    raw = os.environ.get("DEEPBIOISOSTERE_MCP_OUTPUT_DIR", "").strip()
-    return Path(raw).expanduser().resolve() if raw else None
-
-
 def _default_http_device() -> str:
-    env_dev = os.environ.get("DEEPBIOISOSTERE_DEVICE", "").strip()
-    return env_dev or "cpu"
-
-
-def _check_ancestors_not_files(path: Path) -> None:
-    """Reject paths whose existing parent ancestor is a non-directory file."""
-    for ancestor in path.parents:
-        if ancestor.exists():
-            if not ancestor.is_dir():
-                raise ValueError("output_csv parent path points to a non-directory file.")
-            break
-
-
-def _check_sandbox_dir_fd_support() -> None:
-    """Ensure the platform supports dir_fd operations required for race-free sandbox writes."""
-    if any(
-        fn not in os.supports_dir_fd
-        for fn in (os.open, os.mkdir, os.link, os.unlink)
-    ):
-        raise ValueError(
-            "Sandbox output_csv writes require POSIX dir_fd support; "
-            "omit output_csv to receive JSON summaries."
-        )
+    return os.environ.get("DEEPBIOISOSTERE_DEVICE", "").strip() or "cpu"
 
 
 def _resolve_output_csv(
-    output_csv: str | None,
-    *,
-    allow_file_output: bool,
-    output_dir: Path | None,
+    output_csv: str | None, *, allow_file_output: bool
 ) -> Path | None:
-    """Validate and resolve an optional CSV write target while preserving the final name for O_NOFOLLOW."""
-    if output_csv is None:
-        return None
-    cleaned = output_csv.strip()
+    """Validate an optional local CSV write path; HTTP mode disables server file writes."""
+    cleaned = (output_csv or "").strip()
     if not cleaned:
         return None
     if "\x00" in cleaned:
         raise ValueError("output_csv must not contain NUL bytes.")
     if not allow_file_output:
         raise ValueError(
-            "Server-side output_csv writes are disabled in HTTP mode. "
-            "Omit output_csv to receive JSON summaries, or configure "
-            "DEEPBIOISOSTERE_MCP_OUTPUT_DIR on the server."
+            "Server-side output_csv writes are disabled in HTTP mode; "
+            "omit output_csv to receive JSON summaries."
         )
 
     candidate = Path(cleaned).expanduser()
-    if candidate.name in ("", ".", ".."):
+    if candidate.name in ("", ".", "..") or candidate.suffix.lower() != ".csv":
         raise ValueError("output_csv must name a '.csv' file.")
 
-    if output_dir is not None:
-        _check_sandbox_dir_fd_support()
-        allowed_root = output_dir.expanduser().resolve()
-        _check_ancestors_not_files(allowed_root)
-        if allowed_root.exists() and not allowed_root.is_dir():
-            raise ValueError("Configured output directory points to a non-directory file.")
-        if not candidate.is_absolute():
-            candidate = allowed_root / candidate
-        # Resolve only the parent so final-component symlinks remain intact for O_NOFOLLOW.
-        parent_resolved = candidate.parent.resolve()
-        target = parent_resolved / candidate.name
-        if not target.is_relative_to(allowed_root) or target == allowed_root:
-            raise ValueError(
-                f"output_csv must stay inside the configured output directory ({allowed_root.name})."
-            )
-    else:
-        target = candidate.parent.resolve() / candidate.name
-
-    if target.suffix.lower() != ".csv":
-        raise ValueError("output_csv must end with '.csv'.")
+    # Resolve only the parent so final-component symlinks stay intact for O_NOFOLLOW.
+    target = candidate.parent.resolve() / candidate.name
     if target.is_symlink():
         raise ValueError("output_csv must not be a symbolic link.")
-    _check_ancestors_not_files(target)
-    if target.exists() and target.is_dir():
+    if target.is_dir():
         raise ValueError("output_csv points to an existing directory.")
-    if output_dir is not None and target.exists():
-        raise ValueError(
-            "output_csv already exists in the sandbox output directory; choose a fresh filename."
-        )
+    existing_parent = next((a for a in target.parents if a.exists()), None)
+    if existing_parent is not None and not existing_parent.is_dir():
+        raise ValueError("output_csv parent path points to a non-directory file.")
     return target
 
 
-def _open_sandbox_csv(
-    out_path: Path, sandbox_root: Path
-) -> tuple[int, int, str, str]:
-    """Walk subdirectories relative to an open root fd and create a private temp file.
-
-    Returns ``(tmp_fd, parent_dir_fd, tmp_name, final_name)`` so callers write
-    completely to ``tmp_name``, publish atomically via ``os.link`` (no-overwrite),
-    and always unlink only ``tmp_name``.
-    """
-    _check_sandbox_dir_fd_support()
-    allowed_root = sandbox_root.expanduser().resolve()
-    rel = out_path.relative_to(allowed_root)
-    parts = rel.parts
-    if not parts or any(p in ("", ".", "..") for p in parts):
-        raise ValueError("Invalid sandbox output_csv path.")
-
-    allowed_root.mkdir(parents=True, exist_ok=True)
-    file_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-    if hasattr(os, "O_NOFOLLOW"):
-        file_flags |= os.O_NOFOLLOW
-
-    dir_flags = os.O_RDONLY
-    if hasattr(os, "O_DIRECTORY"):
-        dir_flags |= os.O_DIRECTORY
-    if hasattr(os, "O_NOFOLLOW"):
-        dir_flags |= os.O_NOFOLLOW
-
-    cur_fd = os.open(allowed_root, dir_flags)
+def _write_csv_safely(df: pd.DataFrame, out_path: Path) -> None:
+    """Write a local CSV file without following a final symbolic link."""
     try:
-        for dirname in parts[:-1]:
-            try:
-                os.mkdir(dirname, 0o700, dir_fd=cur_fd)
-            except FileExistsError:
-                pass
-            next_fd = os.open(dirname, dir_flags, dir_fd=cur_fd)
-            os.close(cur_fd)
-            cur_fd = next_fd
-
-        tmp_name = f".deepbioisostere.{os.getpid()}.{uuid.uuid4().hex}.tmp"
-        file_fd = os.open(tmp_name, file_flags, 0o600, dir_fd=cur_fd)
-        return file_fd, cur_fd, tmp_name, parts[-1]
-    except BaseException:
-        os.close(cur_fd)
-        raise
-
-
-def _write_csv_safely(
-    df: pd.DataFrame,
-    out_path: Path,
-    *,
-    sandbox_root: Path | None,
-) -> None:
-    """Write a CSV file without following symlinks; in sandbox mode publish atomically via dir_fd link."""
-    parent_fd: int | None = None
-    tmp_name: str | None = None
-    final_name = out_path.name
-    try:
-        if sandbox_root is not None:
-            fd, parent_fd, tmp_name, final_name = _open_sandbox_csv(
-                out_path, sandbox_root
-            )
-        else:
-            out_path.parent.mkdir(parents=True, exist_ok=True)
-            flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
-            if hasattr(os, "O_NOFOLLOW"):
-                flags |= os.O_NOFOLLOW
-            fd = os.open(out_path, flags, 0o600)
-    except OSError as exc:
-        _logger.warning("Failed to open output_csv %s: %s", out_path, exc)
-        reason = exc.strerror or type(exc).__name__
-        raise ValueError(f"Unable to write output_csv ({reason}).") from None
-
-    try:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        fd = os.open(out_path, flags, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
             df.to_csv(handle, index=False)
-        if parent_fd is not None and tmp_name is not None:
-            try:
-                os.link(
-                    tmp_name,
-                    final_name,
-                    src_dir_fd=parent_fd,
-                    dst_dir_fd=parent_fd,
-                )
-            except FileExistsError as exc:
-                raise ValueError(
-                    "output_csv already exists in the sandbox output directory; choose a fresh filename."
-                ) from exc
     except OSError as exc:
-        _logger.warning("Failed while writing output_csv %s: %s", out_path, exc)
+        _logger.warning("Failed to write output_csv %s: %s", out_path, exc)
         reason = exc.strerror or type(exc).__name__
         raise ValueError(f"Unable to write output_csv ({reason}).") from None
-    finally:
-        if parent_fd is not None:
-            if tmp_name is not None:
-                try:
-                    os.unlink(tmp_name, dir_fd=parent_fd)
-                except OSError:
-                    pass
-            os.close(parent_fd)
 
 
 def _evict_oldest_generators(max_cached: int) -> None:
@@ -465,6 +326,72 @@ def _get_warm_generator(
     return generator
 
 
+def _run_locked_generation(
+    properties: tuple[str, ...],
+    *,
+    device: str,
+    new_frag_type: str,
+    num_samples: int,
+    seed: int | None,
+    run_fn: Callable[[Generator], pd.DataFrame],
+) -> tuple[pd.DataFrame, bool, float]:
+    """Run model generation under _INFERENCE_LOCK with warm-cache telemetry."""
+    from .utils import set_seed
+
+    t0 = time.perf_counter()
+    with _INFERENCE_LOCK:
+        with _CACHE_LOCK:
+            cache_hit = (properties, device, new_frag_type, False) in _GENERATOR_CACHE
+        generator = _get_warm_generator(
+            properties, device=device, new_frag_type=new_frag_type
+        )
+        generator.num_sample_each_mol = num_samples
+        if seed is not None:
+            set_seed(seed)
+        df = run_fn(generator)
+    return df, cache_hit, round(time.perf_counter() - t0, 2)
+
+
+def _prepare_batch_inputs(
+    smiles_list: list[str], *, resolve_name: bool
+) -> tuple[list[tuple[int, dict[str, Any]]], list[dict[str, Any]]]:
+    """Inspect a batch of inputs, enforcing the replaceable-site budget."""
+    from .inspect import inspect_molecule
+
+    valid_inputs: list[tuple[int, dict[str, Any]]] = []
+    skipped: list[dict[str, Any]] = []
+    total_sites = 0
+    for orig_idx, smi in enumerate(smiles_list):
+        try:
+            info = inspect_molecule(smi, allow_name_lookup=resolve_name)
+        except ValueError as exc:
+            skipped.append(
+                {"input_index": orig_idx, "query": smi, "smiles": smi, "reason": str(exc)}
+            )
+            continue
+        if not info["can_modify"]:
+            skipped.append(
+                {
+                    "input_index": orig_idx,
+                    "query": smi,
+                    "smiles": smi,
+                    "reason": info["reason"],
+                }
+            )
+            continue
+        total_sites += info["num_replaceable_fragments"]
+        if total_sites > MAX_BATCH_TOTAL_SITES:
+            raise ValueError(
+                f"Batch exceeds maximum replaceable-site budget ({MAX_BATCH_TOTAL_SITES}); "
+                "split into smaller batches."
+            )
+        valid_inputs.append((orig_idx, info))
+
+    if not valid_inputs:
+        raise ValueError("No valid modifiable molecules in smiles_list.")
+    return valid_inputs, skipped
+
+
 def list_supported_objectives_impl(*, expose_local_paths: bool = True) -> dict[str, Any]:
     """Return supported property combinations, delta guidance, and cache status."""
     from . import __version__
@@ -508,6 +435,13 @@ def inspect_molecule_impl(
         _INSPECT_SLOTS.release()
 
 
+def _validate_sample_bounds(num_samples: int, top_k: int, *, top_k_name: str = "top_k") -> None:
+    if num_samples < 1 or num_samples > MAX_NUM_SAMPLES:
+        raise ValueError(f"num_samples must be between 1 and {MAX_NUM_SAMPLES}.")
+    if top_k < 1 or top_k > MAX_TOP_K:
+        raise ValueError(f"{top_k_name} must be between 1 and {MAX_TOP_K}.")
+
+
 def suggest_bioisosteres_impl(
     smiles: str,
     targets: dict[str, float],
@@ -521,10 +455,7 @@ def suggest_bioisosteres_impl(
     resolve_name: bool = False,
 ) -> dict[str, Any]:
     """Run autonomous or pinned-fragment bioisosteric replacement for one molecule."""
-    if num_samples < 1 or num_samples > MAX_NUM_SAMPLES:
-        raise ValueError(f"num_samples must be between 1 and {MAX_NUM_SAMPLES}.")
-    if top_k < 1 or top_k > MAX_TOP_K:
-        raise ValueError(f"top_k must be between 1 and {MAX_TOP_K}.")
+    _validate_sample_bounds(num_samples, top_k)
     if (leaving_frag is None) != (atom_idx is None):
         raise ValueError("leaving_frag and atom_idx must both be provided or both None.")
 
@@ -539,7 +470,6 @@ def suggest_bioisosteres_impl(
         inspect_molecule,
         validate_leaving_fragment,
     )
-    from .utils import set_seed
 
     if not _INFERENCE_SLOTS.acquire(blocking=False):
         raise ValueError(
@@ -551,48 +481,36 @@ def suggest_bioisosteres_impl(
             raise ValueError(f"Cannot modify {smiles!r}: {mol_info['reason']}")
 
         resolved_smi = mol_info["smiles"]
-        if leaving_frag is not None and atom_idx is not None:
-            validate_leaving_fragment(resolved_smi, leaving_frag, atom_idx)
-        elif mol_info["num_replaceable_fragments"] > MAX_BATCH_TOTAL_SITES:
-            raise ValueError(
-                f"Molecule has {mol_info['num_replaceable_fragments']} replaceable sites, "
-                f"exceeding the autonomous scoring limit ({MAX_BATCH_TOTAL_SITES}); "
-                "pin a specific site with leaving_frag and atom_idx."
-            )
+        pinned_frag = leaving_frag.strip() if leaving_frag is not None else None
+        if pinned_frag is not None and atom_idx is not None:
+            validate_leaving_fragment(resolved_smi, pinned_frag, atom_idx)
 
-        t0 = time.perf_counter()
-        with _INFERENCE_LOCK:
-            with _CACHE_LOCK:
-                cache_hit = (
-                    properties,
-                    device,
-                    new_frag_type,
-                    False,
-                ) in _GENERATOR_CACHE
-            generator = _get_warm_generator(
-                properties, device=device, new_frag_type=new_frag_type
-            )
-            generator.num_sample_each_mol = num_samples
-            if seed is not None:
-                set_seed(seed)
-            if leaving_frag is not None and atom_idx is not None:
-                df = generator.generate_with_leaving_frag(
-                    [
-                        (
-                            resolved_smi,
-                            leaving_frag.strip(),
-                            int(atom_idx),
-                            dict(normalized_targets),
-                        )
-                    ]
+            def _run(gen: Generator) -> pd.DataFrame:
+                return gen.generate_with_leaving_frag(
+                    [(resolved_smi, pinned_frag, int(atom_idx), dict(normalized_targets))]
                 )
-            else:
-                df = generator.generate([(resolved_smi, dict(normalized_targets))])
-        elapsed_s = round(time.perf_counter() - t0, 2)
+        else:
+            if mol_info["num_replaceable_fragments"] > MAX_BATCH_TOTAL_SITES:
+                raise ValueError(
+                    f"Molecule has {mol_info['num_replaceable_fragments']} replaceable sites, "
+                    f"exceeding the autonomous scoring limit ({MAX_BATCH_TOTAL_SITES}); "
+                    "pin a specific site with leaving_frag and atom_idx."
+                )
+
+            def _run(gen: Generator) -> pd.DataFrame:
+                return gen.generate([(resolved_smi, dict(normalized_targets))])
+
+        df, cache_hit, elapsed_s = _run_locked_generation(
+            properties,
+            device=device,
+            new_frag_type=new_frag_type,
+            num_samples=num_samples,
+            seed=seed,
+            run_fn=_run,
+        )
     finally:
         _INFERENCE_SLOTS.release()
 
-    candidates = format_generation_records(df, top_k=top_k)
     payload: dict[str, Any] = {
         "input": {
             "query": mol_info["query"],
@@ -602,14 +520,14 @@ def suggest_bioisosteres_impl(
             "properties": mol_info["properties"],
         },
         "targets": normalized_targets,
-        "mode": "pinned_leaving_fragment" if leaving_frag else "autonomous",
+        "mode": "pinned_leaving_fragment" if pinned_frag else "autonomous",
         "cache_hit": cache_hit,
         "elapsed_seconds": elapsed_s,
         "num_generated": len(df),
-        "candidates": candidates,
+        "candidates": format_generation_records(df, top_k=top_k),
     }
-    if leaving_frag is not None:
-        payload["leaving_fragment"] = leaving_frag.strip()
+    if pinned_frag is not None and atom_idx is not None:
+        payload["leaving_fragment"] = pinned_frag
         payload["atom_idx"] = int(atom_idx)
     return payload
 
@@ -626,18 +544,13 @@ def batch_optimize_impl(
     resolve_name: bool = False,
     *,
     allow_file_output: bool = True,
-    output_dir: Path | None = None,
-    expose_local_paths: bool = True,
 ) -> dict[str, Any]:
-    """Optimize a batch of molecules, optionally write CSV to disk, and return a compact summary."""
+    """Optimize a batch of molecules, optionally write a local CSV, and return compact summaries."""
     if not smiles_list:
         raise ValueError("smiles_list must not be empty.")
     if len(smiles_list) > MAX_BATCH_SIZE:
         raise ValueError(f"smiles_list must contain at most {MAX_BATCH_SIZE} molecules.")
-    if num_samples < 1 or num_samples > MAX_NUM_SAMPLES:
-        raise ValueError(f"num_samples must be between 1 and {MAX_NUM_SAMPLES}.")
-    if top_k_per_mol < 1 or top_k_per_mol > MAX_TOP_K:
-        raise ValueError(f"top_k_per_mol must be between 1 and {MAX_TOP_K}.")
+    _validate_sample_bounds(num_samples, top_k_per_mol, top_k_name="top_k_per_mol")
     if len(smiles_list) * num_samples > MAX_BATCH_TOTAL_SAMPLES:
         raise ValueError(
             f"Total batch work (len(smiles_list) * num_samples) must be <= {MAX_BATCH_TOTAL_SAMPLES}."
@@ -647,74 +560,33 @@ def batch_optimize_impl(
     seed = _validate_seed(seed)
     device = _validate_device(device)
     new_frag_type = _validate_frag_type(new_frag_type)
-    out_path = _resolve_output_csv(
-        output_csv, allow_file_output=allow_file_output, output_dir=output_dir
-    )
+    out_path = _resolve_output_csv(output_csv, allow_file_output=allow_file_output)
     properties = tuple(sorted(normalized_targets))
 
-    from .inspect import enrich_with_deltas, format_generation_records, inspect_molecule
-    from .utils import set_seed
+    from .inspect import enrich_with_deltas, format_generation_records
 
     if not _INFERENCE_SLOTS.acquire(blocking=False):
         raise ValueError(
             "Server is busy processing other generation requests; please retry shortly."
         )
     try:
-        valid_inputs: list[tuple[int, dict[str, Any]]] = []
-        skipped: list[dict[str, Any]] = []
-        total_sites = 0
-        for orig_idx, smi in enumerate(smiles_list):
-            try:
-                info = inspect_molecule(smi, allow_name_lookup=resolve_name)
-            except ValueError as exc:
-                skipped.append(
-                    {"input_index": orig_idx, "query": smi, "smiles": smi, "reason": str(exc)}
-                )
-                continue
-            if not info["can_modify"]:
-                skipped.append(
-                    {
-                        "input_index": orig_idx,
-                        "query": smi,
-                        "smiles": smi,
-                        "reason": info["reason"],
-                    }
-                )
-                continue
-            total_sites += info["num_replaceable_fragments"]
-            if total_sites > MAX_BATCH_TOTAL_SITES:
-                raise ValueError(
-                    f"Batch exceeds maximum replaceable-site budget ({MAX_BATCH_TOTAL_SITES}); "
-                    "split into smaller batches."
-                )
-            valid_inputs.append((orig_idx, info))
-
-        if not valid_inputs:
-            raise ValueError("No valid modifiable molecules in smiles_list.")
-
-        t0 = time.perf_counter()
-        with _INFERENCE_LOCK:
-            with _CACHE_LOCK:
-                cache_hit = (
-                    properties,
-                    device,
-                    new_frag_type,
-                    False,
-                ) in _GENERATOR_CACHE
-            generator = _get_warm_generator(
-                properties, device=device, new_frag_type=new_frag_type
-            )
-            generator.num_sample_each_mol = num_samples
-            if seed is not None:
-                set_seed(seed)
-            df = generator.generate(
-                [(item["smiles"], dict(normalized_targets)) for _, item in valid_inputs]
-            )
-        elapsed_s = round(time.perf_counter() - t0, 2)
+        valid_inputs, skipped = _prepare_batch_inputs(
+            smiles_list, resolve_name=resolve_name
+        )
+        batch_args = [
+            (item["smiles"], dict(normalized_targets)) for _, item in valid_inputs
+        ]
+        df, cache_hit, elapsed_s = _run_locked_generation(
+            properties,
+            device=device,
+            new_frag_type=new_frag_type,
+            num_samples=num_samples,
+            seed=seed,
+            run_fn=lambda gen: gen.generate(batch_args),
+        )
     finally:
         _INFERENCE_SLOTS.release()
 
-    output_csv_reported: str | None = None
     if out_path is not None:
         enriched = enrich_with_deltas(df)
         if not enriched.empty and "INPUT-MOL-IDX" in enriched.columns:
@@ -723,15 +595,7 @@ def batch_optimize_impl(
                 for gen_idx, (orig_idx, _) in enumerate(valid_inputs)
             }
             enriched["INPUT-MOL-IDX"] = enriched["INPUT-MOL-IDX"].map(idx_map)
-        _write_csv_safely(enriched, out_path, sandbox_root=output_dir)
-        if expose_local_paths:
-            output_csv_reported = str(out_path)
-        elif output_dir is not None:
-            output_csv_reported = str(
-                out_path.relative_to(output_dir.expanduser().resolve())
-            )
-        else:
-            output_csv_reported = out_path.name
+        _write_csv_safely(enriched, out_path)
 
     per_molecule: list[dict[str, Any]] = []
     for gen_idx, (orig_idx, item) in enumerate(valid_inputs):
@@ -749,7 +613,7 @@ def batch_optimize_impl(
 
     return {
         "targets": normalized_targets,
-        "output_csv": output_csv_reported,
+        "output_csv": str(out_path) if out_path is not None else None,
         "cache_hit": cache_hit,
         "elapsed_seconds": elapsed_s,
         "total_inputs": len(smiles_list),
@@ -790,7 +654,6 @@ def build_transport_security(host: str) -> TransportSecuritySettings | None:
         )
 
     if host in _LOOPBACK_HOSTS:
-        # Let MCP 2.x auto-enable its strict loopback allowlists.
         return None
 
     _logger.warning(
@@ -807,7 +670,7 @@ class _BearerAuthASGI:
 
     def __init__(self, asgi_app: ASGIApp, api_key: str) -> None:
         self._app = asgi_app
-        self._expected = f"Bearer {api_key}".encode("utf-8")
+        self._expected = f"Bearer {api_key}".encode()
 
     async def __call__(
         self, scope: dict[str, Any], receive: ASGIReceive, send: ASGISend
@@ -846,18 +709,12 @@ def wrap_bearer_auth(asgi_app: ASGIApp, api_key: str | None) -> ASGIApp:
 def create_server(
     *,
     allow_file_output: bool = True,
-    output_dir: Path | None = None,
     expose_local_paths: bool = True,
     locked_device: str | None = None,
 ) -> MCPServer:
     """Create and configure a DeepBioisostere MCPServer instance."""
     _require_mcp()
     _configure_stderr_logging()
-    effective_output_dir = (
-        output_dir
-        if output_dir is not None
-        else (_env_output_dir() if allow_file_output else None)
-    )
     validated_locked_device = (
         _validate_device(locked_device) if locked_device is not None else None
     )
@@ -954,10 +811,9 @@ def create_server(
         seed: int | None = None,
         resolve_name: bool = False,
     ) -> dict[str, Any]:
-        """Optimize multiple molecules (up to 100 inputs, total samples <= 2000, total replaceable sites <= 500), optionally write enriched results to a .csv file, and return top-k previews.
+        """Optimize multiple molecules (up to 100 inputs, total samples <= 2000, total replaceable sites <= 500), optionally write enriched results to a local .csv file in stdio mode, and return top-k previews.
 
-        In HTTP/remote mode, server-side CSV writes are disabled unless DEEPBIOISOSTERE_MCP_OUTPUT_DIR
-        is configured; omit output_csv to receive structured JSON summaries directly.
+        In HTTP/remote mode, server-side CSV writes are disabled; omit output_csv to receive structured JSON summaries directly.
 
         Note: the first call for a given objective combination in a fresh session loads
         the ~713 MB fragment library and checkpoint (~20-30s on CPU); tell the user
@@ -974,8 +830,6 @@ def create_server(
                 seed=seed,
                 resolve_name=resolve_name,
                 allow_file_output=allow_file_output,
-                output_dir=effective_output_dir,
-                expose_local_paths=expose_local_paths,
             )
         except (ValueError, AssetError) as exc:
             raise ToolError(str(exc)) from None
@@ -1010,12 +864,8 @@ def run_server(
     elif transport == "streamable-http":
         import uvicorn
 
-        output_dir = _env_output_dir()
-        if output_dir is not None:
-            output_dir.mkdir(parents=True, exist_ok=True)
         http_server = create_server(
-            allow_file_output=output_dir is not None,
-            output_dir=output_dir,
+            allow_file_output=False,
             expose_local_paths=False,
             locked_device=_default_http_device(),
         )

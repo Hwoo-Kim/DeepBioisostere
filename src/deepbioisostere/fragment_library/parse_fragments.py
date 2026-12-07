@@ -1,12 +1,20 @@
 import argparse
+import contextlib
+import logging
 import os
 import os.path as op
 import pickle
 import shutil
+import tempfile
 from functools import partial
 from multiprocessing import cpu_count
 from pathlib import Path
 from typing import Tuple
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows fallback
+    fcntl = None  # type: ignore[assignment]
 
 import pandas
 import torch
@@ -16,6 +24,42 @@ from tqdm import tqdm
 
 from ..brics import brics
 from ..feature import from_mol
+
+logger = logging.getLogger(__name__)
+
+
+@contextlib.contextmanager
+def _directory_lock(lock_path: Path):
+    """Serialize concurrent cache rebuilds inside the same fragment library directory."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(lock_path, "a+", encoding="utf-8") as handle:
+        if fcntl is not None:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            if fcntl is not None:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+def _atomic_pickle_dump(obj: object, target_path: Path) -> None:
+    """Write a pickle to a private sibling temp file and atomically replace target_path."""
+    fd, tmp_name = tempfile.mkstemp(
+        dir=target_path.parent,
+        prefix=f".{target_path.name}.",
+        suffix=".tmp",
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as fw:
+            pickle.dump(obj, fw)
+            fw.flush()
+            os.fsync(fw.fileno())
+        os.replace(tmp_path, target_path)
+    except Exception:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink()
+        raise
 
 
 class FragLibProcessor:
@@ -220,64 +264,69 @@ class FragLibProcessor:
         Only the csv file would be provided since other tensor tiles are too large to be uploaded.
         By running this method, frag_features.pkl and frag_brics_maskings.pkl files will be generated.
         """
-        # Setting save paths
-        frag_features_path = op.join(frag_lib_dir, "frag_features.pkl")
-        frag_brics_maskings_path = op.join(frag_lib_dir, "frag_brics_maskings.pkl")
+        frag_lib_dir = Path(frag_lib_dir)
+        frag_features_path = frag_lib_dir / "frag_features.pkl"
+        frag_brics_maskings_path = frag_lib_dir / "frag_brics_maskings.pkl"
 
-        # Read fragment library
-        frag_lib_csv_file = frag_lib_dir / "fragment_library.csv"
-        frag_lib_df = pandas.read_csv(
-            frag_lib_csv_file, sep="\t", dtype={"DATA-TYPE": str, "BRICS-TYPE": str}
-        )
-        new_frags_df = frag_lib_df[
-            frag_lib_df["NEW-OLD"] == "new"
-        ]  # only insertion fragments
+        with _directory_lock(frag_lib_dir / ".prepare.lock"):
+            if frag_features_path.is_file() and frag_brics_maskings_path.is_file():
+                logger.info("Fragment library caches already exist in %s.", frag_lib_dir)
+                return
 
-        # parsing fragments
-        print("Parsing fragments...")
-        frag_tmp_dir = frag_lib_dir / "frags_tmp"
-        frag_tmp_dir.mkdir(exist_ok=True)
-        _fragParsing = partial(cls.fragParsing, frag_tmp_dir=frag_tmp_dir)
-        with mp.Pool(num_cores) as p:
-            parsing_result = p.map(_fragParsing, new_frags_df.iterrows())
-        num_frags = len(parsing_result)
+            # Read fragment library
+            frag_lib_csv_file = frag_lib_dir / "fragment_library.csv"
+            frag_lib_df = pandas.read_csv(
+                frag_lib_csv_file, sep="\t", dtype={"DATA-TYPE": str, "BRICS-TYPE": str}
+            )
+            new_frags_df = frag_lib_df[
+                frag_lib_df["NEW-OLD"] == "new"
+            ]  # only insertion fragments
 
-        # Retrieve parsed fragments
-        print("Retrieving parsed fragments...")
-        frag_smi_to_feature = dict()
-        parsed_frag_files = [f"{idx}.pt" for idx in range(num_frags)]
-        for f in parsed_frag_files:
-            frag_feature = torch.load(os.path.join(frag_tmp_dir, f), weights_only=False)
-            assert frag_feature, "MolFromSmiles for fragment yielded None."
-            frag_smi_to_feature[frag_feature.smiles] = frag_feature
-        shutil.rmtree(frag_tmp_dir)
+            # Parse fragments inside a process-private temporary directory so concurrent
+            # callers never collide on shared scratch filenames.
+            logger.info("Parsing %d fragments...", len(new_frags_df))
+            with tempfile.TemporaryDirectory(
+                dir=frag_lib_dir, prefix=".frags_tmp_"
+            ) as tmp_dir_str:
+                frag_tmp_dir = Path(tmp_dir_str)
+                _fragParsing = partial(cls.fragParsing, frag_tmp_dir=frag_tmp_dir)
+                with mp.Pool(num_cores) as p:
+                    parsing_result = p.map(_fragParsing, new_frags_df.iterrows())
+                num_frags = len(parsing_result)
 
-        # Handling the parsing results
-        print("Handling the parsing results...")
-        num_new_data = new_frags_df.shape[0]
-        frag_brics_maskings = dict()  # "frag_brics_maskings.pkl"   for train only
-        for idx, result in enumerate(parsing_result):
-            brics_type_tuple, possible_adj_types = result
-            brics_type_tuple = ",".join(map(str, brics_type_tuple))
-
-            for adj_type in possible_adj_types:
-                if adj_type in frag_brics_maskings:
-                    frag_brics_maskings[adj_type][idx] = True
-                else:
-                    frag_brics_maskings[adj_type] = torch.zeros(
-                        num_new_data, dtype=bool
+                # Retrieve parsed fragments
+                logger.info("Retrieving parsed fragments...")
+                frag_smi_to_feature = dict()
+                parsed_frag_files = [f"{idx}.pt" for idx in range(num_frags)]
+                for f in parsed_frag_files:
+                    frag_feature = torch.load(
+                        os.path.join(frag_tmp_dir, f), weights_only=False
                     )
-                    frag_brics_maskings[adj_type][idx] = True
-        print("Done.")
+                    assert frag_feature, "MolFromSmiles for fragment yielded None."
+                    frag_smi_to_feature[frag_feature.smiles] = frag_feature
 
-        # the fragment features are saved into a pickle file
-        print("Saving the results...")
-        with open(frag_features_path, "wb") as fw:
-            pickle.dump(frag_smi_to_feature, fw)
-        with open(frag_brics_maskings_path, "wb") as fw:
-            pickle.dump(frag_brics_maskings, fw)
+            # Handling the parsing results
+            logger.info("Handling the parsing results...")
+            num_new_data = new_frags_df.shape[0]
+            frag_brics_maskings = dict()  # "frag_brics_maskings.pkl"   for train only
+            for idx, result in enumerate(parsing_result):
+                brics_type_tuple, possible_adj_types = result
+                brics_type_tuple = ",".join(map(str, brics_type_tuple))
 
-        print("Done.")
+                for adj_type in possible_adj_types:
+                    if adj_type in frag_brics_maskings:
+                        frag_brics_maskings[adj_type][idx] = True
+                    else:
+                        frag_brics_maskings[adj_type] = torch.zeros(
+                            num_new_data, dtype=bool
+                        )
+                        frag_brics_maskings[adj_type][idx] = True
+
+            # Atomically publish completed cache files so readers never observe partial files.
+            logger.info("Saving fragment library caches...")
+            _atomic_pickle_dump(frag_smi_to_feature, frag_features_path)
+            _atomic_pickle_dump(frag_brics_maskings, frag_brics_maskings_path)
+            logger.info("Fragment library cache preparation complete.")
 
         return
 

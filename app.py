@@ -16,6 +16,10 @@ import json
 import os
 from typing import Any
 
+# Keep Gradio analytics/telemetry disabled by default so offline and proprietary
+# deployments do not phone home on startup.
+os.environ.setdefault("GRADIO_ANALYTICS_ENABLED", "False")
+
 import gradio as gr
 import pandas as pd
 import torch
@@ -25,7 +29,7 @@ from rdkit import Chem
 from rdkit.Chem import Draw, FragmentMatcher
 from starlette.routing import Route
 
-from deepbioisostere.assets import AVAILABLE_PROPERTY_SETS
+from deepbioisostere.assets import AVAILABLE_PROPERTY_SETS, AssetError
 from deepbioisostere.inspect import inspect_molecule as _inspect_molecule
 from deepbioisostere.mcp_server import (
     build_transport_security,
@@ -42,7 +46,7 @@ _INSERTING_COLOR = (1.0, 0.72, 0.72)
 
 
 def _default_device() -> str:
-    if env_device := os.environ.get("DEEPBIOISOSTERE_DEVICE"):
+    if env_device := os.environ.get("DEEPBIOISOSTERE_DEVICE", "").strip():
         return env_device
     return "cuda:0" if torch.cuda.is_available() else "cpu"
 
@@ -175,7 +179,7 @@ def inspect_compound(
         raise gr.Error("Please enter a SMILES string.")
     try:
         info = _inspect_molecule(cleaned, allow_name_lookup=bool(resolve_name))
-    except ValueError as exc:
+    except (ValueError, AssetError) as exc:
         raise gr.Error(str(exc)) from None
 
     props = info["properties"]
@@ -235,9 +239,12 @@ def run_bioisosteric_replacement(
     props = [p.strip().lower() for p in objective.split("+") if p.strip()]
     if not props:
         raise gr.Error(f"Invalid property objective: {objective!r}.")
-    targets: dict[str, float] = {props[0]: float(delta_1)}
-    if len(props) > 1:
-        targets[props[1]] = 0.0 if delta_2 is None else float(delta_2)
+    try:
+        targets: dict[str, float] = {props[0]: float(delta_1)}
+        if len(props) > 1:
+            targets[props[1]] = 0.0 if delta_2 is None else float(delta_2)
+    except (TypeError, ValueError):
+        raise gr.Error("Target deltas must be valid numbers.") from None
 
     # Gradio 6 sends None for untouched empty Textbox inputs inside an Accordion.
     pinned_frag = (leaving_frag or "").strip() or None
@@ -268,7 +275,7 @@ def run_bioisosteric_replacement(
             seed=seed,
             resolve_name=bool(resolve_name),
         )
-    except ValueError as exc:
+    except (ValueError, AssetError) as exc:
         raise gr.Error(str(exc)) from None
 
     candidates = result["candidates"]
@@ -337,7 +344,7 @@ def run_bioisosteric_replacement(
 
 def build_demo() -> gr.Blocks:
     """Build the Gradio Blocks browser UI."""
-    with gr.Blocks(title="DeepBioisostere") as demo:
+    with gr.Blocks(title="DeepBioisostere", analytics_enabled=False) as demo:
         gr.Markdown(
             "# DeepBioisostere\n"
             "Autonomous bioisosteric replacement for multi-property optimization in drug design "

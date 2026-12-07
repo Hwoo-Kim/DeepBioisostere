@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
 from collections import OrderedDict
 from typing import Any
 from urllib.error import URLError
@@ -43,6 +44,7 @@ _SMILES_HINT_RE = re.compile(
     r"[=#@\\/*%]|\[[^\]]*[+\-@H*][^\]]*\]|[cnos][1-9]"
 )
 _NAME_CACHE: OrderedDict[str, tuple[str, str]] = OrderedDict()
+_NAME_CACHE_LOCK = threading.Lock()
 
 
 class _NoRedirectHandler(HTTPRedirectHandler):
@@ -87,9 +89,10 @@ def _lookup_external_name(query: str) -> tuple[str, str] | None:
     """Resolve a ChEMBL ID or drug/IUPAC name to (smiles, source_label) via public APIs."""
     if query in (".", ".."):
         return None
-    if query in _NAME_CACHE:
-        _NAME_CACHE.move_to_end(query)
-        return _NAME_CACHE[query]
+    with _NAME_CACHE_LOCK:
+        if query in _NAME_CACHE:
+            _NAME_CACHE.move_to_end(query)
+            return _NAME_CACHE[query]
 
     result: tuple[str, str] | None = None
     if _CHEMBL_ID_RE.match(query):
@@ -122,9 +125,10 @@ def _lookup_external_name(query: str) -> tuple[str, str] | None:
 
     # Cache only successful resolutions so transient network failures recover cleanly.
     if result is not None:
-        while len(_NAME_CACHE) >= _NAME_CACHE_SIZE:
-            _NAME_CACHE.popitem(last=False)
-        _NAME_CACHE[query] = result
+        with _NAME_CACHE_LOCK:
+            while len(_NAME_CACHE) >= _NAME_CACHE_SIZE:
+                _NAME_CACHE.popitem(last=False)
+            _NAME_CACHE[query] = result
     return result
 
 
@@ -254,9 +258,30 @@ def inspect_molecule(
             f"Molecule has {mol.GetNumHeavyAtoms()} heavy atoms, exceeding the "
             f"{MAX_HEAVY_ATOMS}-heavy-atom limit."
         )
+    if any(atom.GetAtomicNum() == 0 for atom in mol.GetAtoms()):
+        raise ValueError(
+            "Input SMILES contains dummy/wildcard atoms ('*'), which are not supported "
+            "for whole-molecule bioisosteric replacement."
+        )
 
     canonical = Chem.MolToSmiles(mol)
     props = {k: round(v, 4) for k, v in compute_properties(mol).items()}
+
+    if len(Chem.GetMolFrags(mol)) > 1:
+        return {
+            "query": smiles,
+            "smiles": resolved_smiles,
+            "canonical_smiles": canonical,
+            "resolved_from": resolved_from,
+            "num_heavy_atoms": mol.GetNumHeavyAtoms(),
+            "properties": props,
+            "can_modify": False,
+            "reason": (
+                "Multi-component or salt SMILES is not supported; strip counterions "
+                "or salts and pass a single parent molecule."
+            ),
+            "fragments": [],
+        }
 
     data = InferenceDataset.parse_smiles(resolved_smiles)
     if data is None or data.num_allowed_subgraph == 0:
@@ -336,16 +361,17 @@ def validate_leaving_fragment(
 
     Raises ``ValueError`` upfront before loading any checkpoint or fragment library.
     """
-    if not leaving_frag or not leaving_frag.strip():
-        raise ValueError("leaving_frag must not be empty.")
+    cleaned_frag = leaving_frag.strip() if leaving_frag else ""
+    if not cleaned_frag or any(ch.isspace() for ch in cleaned_frag):
+        raise ValueError(f"Invalid leaving_frag SMILES: {leaving_frag!r}.")
     if atom_idx < 0:
         raise ValueError(f"atom_idx must be >= 0, got {atom_idx}.")
-    frag_mol = Chem.MolFromSmiles(leaving_frag.strip())
+    frag_mol = Chem.MolFromSmiles(cleaned_frag)
     if frag_mol is None:
         raise ValueError(f"Invalid leaving_frag SMILES: {leaving_frag!r}.")
 
     ds = InferenceDataset(smiles_list=[smiles], conditioner=None, prop_dict_list=None)
-    ds.set_leaving_frag_inform([leaving_frag.strip()], [int(atom_idx)])
+    ds.set_leaving_frag_inform([cleaned_frag], [int(atom_idx)])
     item = ds[0]
     if item is None or item["data"].num_allowed_subgraph != 1:
         raise ValueError(

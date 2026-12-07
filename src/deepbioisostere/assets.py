@@ -18,6 +18,7 @@ here downloads at import time.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import time
@@ -113,6 +114,15 @@ def default_cache_dir() -> Path:
     return base / "deepbioisostere"
 
 
+def _hub_cache_root() -> Path:
+    """Return the cache root for Hub downloads, namespacing non-default repo/revision overrides."""
+    base = default_cache_dir()
+    repo_id = hf_repo_id()
+    revision = hf_revision(repo_id)
+    if repo_id == DEFAULT_HF_REPO_ID and revision == DEFAULT_HF_REVISION:
+        return base
+    tag = hashlib.sha256(f"{repo_id}@{revision or ''}".encode("utf-8")).hexdigest()[:12]
+    return base / "revisions" / tag
 def _asset_dir_override() -> Path | None:
     if env := os.environ.get("DEEPBIOISOSTERE_ASSET_DIR"):
         return Path(env).expanduser()
@@ -250,7 +260,7 @@ def resolve_checkpoint(
                 )
                 return candidate
 
-    cached = default_cache_dir() / "checkpoints"
+    cached = _hub_cache_root() / "checkpoints"
     if (candidate := cached / filename).is_file():
         logger.info("checkpoint %s: cache hit at %s (%s)", filename, candidate,
                     _describe_size(candidate))
@@ -286,7 +296,7 @@ def resolve_fragment_library(
                 _log_library(directory, "$DEEPBIOISOSTERE_ASSET_DIR")
                 return directory
 
-    cached = default_cache_dir() / "fragment_library"
+    cached = _hub_cache_root() / "fragment_library"
     cold = not (cached / FRAGMENT_LIBRARY_CSV).is_file()
     if cold:
         logger.info("fragment library: not cached, fetching")

@@ -154,14 +154,25 @@ class TestInspectMolecule:
         pinnable = [f for f in info["fragments"] if f["pinnable"]]
         assert pinnable
 
-        # Valid pin passes; bad anchor or bad SMILES fails cleanly before model load.
+        # Valid pin passes; bad anchor, stray whitespace, or bad SMILES fails cleanly before model load.
         validate_leaving_fragment(
             SAMPLE_SMILES, pinnable[0]["fragment_smiles"], pinnable[0]["anchor_atom_idx"]
         )
         with pytest.raises(ValueError, match="does not match"):
             validate_leaving_fragment(SAMPLE_SMILES, "[*]c1ccccn1", 0)
         with pytest.raises(ValueError, match="Invalid leaving_frag"):
+            validate_leaving_fragment(SAMPLE_SMILES, "[*]c1ccccn1 stray", 12)
+        with pytest.raises(ValueError, match="Invalid leaving_frag"):
             validate_leaving_fragment(SAMPLE_SMILES, "not_a_smiles###", 0)
+
+        # Dummy wildcard atoms ('*') are rejected cleanly instead of crashing generation.
+        with pytest.raises(ValueError, match="dummy/wildcard"):
+            inspect_molecule("*c1ccc(OCCN2CCOCC2)cc1")
+
+        # Multi-component salt SMILES reports a clear multi-component reason.
+        salt_info = inspect_molecule("CCOC(=O)C.[Na+]")
+        assert salt_info["can_modify"] is False
+        assert "Multi-component" in salt_info["reason"]
 
         # Size-pruned BRICS subgraph enumeration handles highly branched molecules fast.
         branched = (
@@ -271,6 +282,25 @@ class TestCliAgentCommands:
         assert res.exit_code == 1
         assert "Unsupported transport" in res.output
 
+    def test_read_smiles_file_supports_smi_with_ids_and_finite_target_check(self, tmp_path):
+        from deepbioisostere.cli import _read_smiles_file
+
+        smi_file = tmp_path / "compounds.smi"
+        smi_file.write_text(f"# header\n{SAMPLE_SMILES} cpd-1\nCC(=O)O,cpd-2\n")
+        assert _read_smiles_file(smi_file) == [SAMPLE_SMILES, "CC(=O)O"]
+
+        res_nan = self.runner.invoke(
+            app, ["generate", "-s", SAMPLE_SMILES, "-t", "mw=nan"]
+        )
+        assert res_nan.exit_code == 1
+        assert "finite" in res_nan.output
+
+        res_zero = self.runner.invoke(
+            app, ["generate", "-s", SAMPLE_SMILES, "-t", "mw=0", "-n", "0"]
+        )
+        assert res_zero.exit_code == 1
+        assert "--num-samples" in res_zero.output
+
     def test_inspect_invalid_smiles_exits_nonzero(self):
         res = self.runner.invoke(app, ["inspect", "-s", "invalid###"])
         assert res.exit_code == 1
@@ -379,16 +409,33 @@ class TestMcpServer:
                 str(dir_csv), allow_file_output=True, output_dir=None
             )
 
-        # Sandbox output_dir rejects path traversal, non-.csv, and existing file overwrite.
+        # Sandbox output_dir rejects path traversal, non-.csv, symlinks, file ancestors, and overwrites.
         ok_path = mcp_mod._resolve_output_csv(
             "run1/results.csv", allow_file_output=True, output_dir=sandbox
         )
-        assert ok_path == (sandbox / "run1" / "results.csv").resolve()
+        assert ok_path == (sandbox / "run1" / "results.csv")
+        mcp_mod._write_csv_safely(pd.DataFrame({"a": [1]}), ok_path, sandbox_root=sandbox)
+        assert ok_path.is_file()
+        with pytest.raises(ValueError, match="already exists"):
+            mcp_mod._write_csv_safely(
+                pd.DataFrame({"a": [2]}), ok_path, sandbox_root=sandbox
+            )
+
         existing = sandbox / "taken.csv"
         existing.write_text("a,b\n1,2\n")
         with pytest.raises(ValueError, match="already exists"):
             mcp_mod._resolve_output_csv(
                 "taken.csv", allow_file_output=True, output_dir=sandbox
+            )
+        with pytest.raises(ValueError, match="non-directory"):
+            mcp_mod._resolve_output_csv(
+                "taken.csv/sub.csv", allow_file_output=True, output_dir=sandbox
+            )
+        symlink_csv = tmp_path / "alias.csv"
+        symlink_csv.symlink_to(existing)
+        with pytest.raises(ValueError, match="symbolic link"):
+            mcp_mod._resolve_output_csv(
+                str(symlink_csv), allow_file_output=True, output_dir=None
             )
 
         with pytest.raises(ValueError, match="configured output directory"):
@@ -447,7 +494,19 @@ class TestMcpServer:
                 num_samples=100,
             )
 
-        # Transport security honors explicit allowed hosts/origins env vars.
+        # Transport security handles explicit allowlists, comma-only values, and origin-only configs.
+        monkeypatch.setenv("DEEPBIOISOSTERE_MCP_ALLOWED_HOSTS", " , ")
+        monkeypatch.delenv("DEEPBIOISOSTERE_MCP_ALLOWED_ORIGINS", raising=False)
+        assert mcp_mod.build_transport_security("127.0.0.1") is None
+
+        monkeypatch.delenv("DEEPBIOISOSTERE_MCP_ALLOWED_HOSTS", raising=False)
+        monkeypatch.setenv("DEEPBIOISOSTERE_MCP_ALLOWED_ORIGINS", "http://127.0.0.1:8765")
+        ts_loopback = mcp_mod.build_transport_security("127.0.0.1")
+        assert ts_loopback is not None
+        assert "127.0.0.1:*" in ts_loopback.allowed_hosts
+        with pytest.raises(ValueError, match="DEEPBIOISOSTERE_MCP_ALLOWED_HOSTS"):
+            mcp_mod.build_transport_security("0.0.0.0")
+
         monkeypatch.setenv("DEEPBIOISOSTERE_MCP_ALLOWED_HOSTS", "demo.example.com")
         monkeypatch.setenv("DEEPBIOISOSTERE_MCP_ALLOWED_ORIGINS", "https://demo.example.com")
         ts = mcp_mod.build_transport_security("0.0.0.0")
@@ -455,6 +514,24 @@ class TestMcpServer:
         assert ts.enable_dns_rebinding_protection is True
         assert ts.allowed_hosts == ["demo.example.com"]
         assert ts.allowed_origins == ["https://demo.example.com"]
+
+        # list_supported_objectives_impl must not block while _INFERENCE_LOCK is held.
+        with mcp_mod._INFERENCE_LOCK:
+            objs = mcp_mod.list_supported_objectives_impl(expose_local_paths=False)
+            assert len(objs["supported_combinations"]) == 7
+
+        # Non-default HF revision does not silently reuse the default warm cache offline.
+        from deepbioisostere.assets import AssetError, resolve_checkpoint
+
+        default_ckpt = tmp_path / "cache" / "checkpoints" / "DeepBioisostere_mw.pt"
+        default_ckpt.parent.mkdir(parents=True)
+        default_ckpt.write_bytes(b"default")
+        monkeypatch.delenv("DEEPBIOISOSTERE_ASSET_DIR", raising=False)
+        monkeypatch.setenv("DEEPBIOISOSTERE_CACHE_DIR", str(tmp_path / "cache"))
+        monkeypatch.setenv("DEEPBIOISOSTERE_OFFLINE", "1")
+        monkeypatch.setenv("DEEPBIOISOSTERE_HF_REVISION", "deadbeef" * 5)
+        with pytest.raises(AssetError, match="Offline mode"):
+            resolve_checkpoint(["mw"])
 
         # Generator.merge_fragment handles empty merge_plans without IndexError.
         from deepbioisostere.generate import GEN_COLUMNS, Generator
@@ -578,7 +655,7 @@ class TestGradioApp:
         assert captured["seed"] is None
         assert captured["resolve_name"] is False
 
-        # Malformed Gradio inputs raise gr.Error instead of TypeError/IndexError.
+        # Malformed Gradio inputs and AssetError raise gr.Error instead of 500s.
         with pytest.raises(gr.Error):
             gradio_app.run_bioisosteric_replacement(
                 SAMPLE_SMILES, "+", -1.0, 0.0, 20, 9
@@ -586,6 +663,20 @@ class TestGradioApp:
         with pytest.raises(gr.Error):
             gradio_app.run_bioisosteric_replacement(
                 SAMPLE_SMILES, "logp + mw", -1.0, 0.0, None, 9
+            )
+        with pytest.raises(gr.Error):
+            gradio_app.run_bioisosteric_replacement(
+                SAMPLE_SMILES, "logp + mw", "bad_num", 0.0, 20, 9
+            )
+        from deepbioisostere.assets import AssetError
+
+        def _raise_asset(**_kwargs):
+            raise AssetError("offline missing checkpoint")
+
+        monkeypatch.setattr(gradio_app, "suggest_bioisosteres_impl", _raise_asset)
+        with pytest.raises(gr.Error, match="offline missing checkpoint"):
+            gradio_app.run_bioisosteric_replacement(
+                SAMPLE_SMILES, "logp + mw", -1.0, 0.0, 20, 9
             )
 
         # Verify changed-fragment highlighting locates real atoms/bonds on the analog.

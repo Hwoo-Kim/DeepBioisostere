@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import sys
 from pathlib import Path
 from typing import Optional
@@ -74,11 +75,16 @@ def _parse_targets(targets: list[str]) -> dict[str, float]:
         name, _, raw = item.partition("=")
         name = name.strip().lower()
         try:
-            parsed[name] = float(raw)
+            val = float(raw)
         except ValueError:
             raise _fail(
                 f"Invalid --target {item!r}: {raw!r} is not a number."
             ) from None
+        if not math.isfinite(val):
+            raise _fail(
+                f"Invalid --target {item!r}: value must be finite."
+            )
+        parsed[name] = val
     return parsed
 
 
@@ -90,8 +96,10 @@ def _read_smiles_file(path: Path) -> list[str]:
         line = line.strip()
         if not line or line.startswith("#"):
             continue
-        # Accept a bare SMILES list or the first column of a csv/tsv.
-        smiles.append(line.replace("\t", ",").split(",")[0].strip())
+        # Accept a bare SMILES list, standard `.smi` (`SMILES name`), or first CSV/TSV column.
+        first = line.replace(",", " ").split()
+        if first:
+            smiles.append(first[0].strip())
     return smiles
 
 
@@ -192,6 +200,8 @@ def generate(
         raise _fail("Pass both --leaving-frag and --atom-idx together.")
     if leaving_frag is not None and len(inputs) != 1:
         raise _fail("--leaving-frag requires exactly one input molecule.")
+    if num_samples < 1:
+        raise _fail("--num-samples must be >= 1.")
     if top_k is not None and top_k < 1:
         raise _fail("--top-k must be >= 1.")
 
@@ -273,13 +283,14 @@ def generate(
 
     if leaving_frag is not None and atom_idx is not None:
         result = generator.generate_with_leaving_frag(
-            [(inspected[0]["smiles"], leaving_frag, atom_idx, dict(targets))]
+            [(inspected[0]["smiles"], leaving_frag.strip(), atom_idx, dict(targets))]
         )
     else:
         result = generator.generate(
             [(item["smiles"], dict(targets)) for item in inspected]
         )
 
+    total_generated = len(result)
     if top_k is not None and not result.empty:
         result = (
             result.groupby("INPUT-MOL-IDX", sort=False, group_keys=False)
@@ -314,11 +325,12 @@ def generate(
             ],
             "targets": targets,
             "mode": "pinned_leaving_fragment" if leaving_frag else "autonomous",
-            "num_generated": len(result),
+            "num_generated": total_generated,
+            "num_returned": len(result),
             "candidates": format_generation_records(result),
         }
         if leaving_frag is not None:
-            payload["leaving_fragment"] = leaving_frag
+            payload["leaving_fragment"] = leaving_frag.strip()
             payload["atom_idx"] = atom_idx
         if csv_path is not None:
             payload["output_csv"] = str(csv_path)

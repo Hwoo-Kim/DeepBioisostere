@@ -30,22 +30,6 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-try:
-    from mcp.server.mcpserver import MCPServer
-    from mcp.server.mcpserver.exceptions import ToolError
-    from mcp.server.transport_security import TransportSecuritySettings
-except ImportError as _mcp_import_error:  # pragma: no cover - optional extra
-    MCPServer = None  # type: ignore[assignment,misc]
-    ToolError = RuntimeError  # type: ignore[assignment,misc]
-    TransportSecuritySettings = None  # type: ignore[assignment,misc]
-else:
-    _mcp_import_error = None
-
-if TYPE_CHECKING:
-    import pandas as pd
-
-    from .generate import Generator
-
 from .assets import (
     AVAILABLE_PROPERTY_SETS,
     VALID_PROPERTIES,
@@ -53,6 +37,22 @@ from .assets import (
     default_cache_dir,
     hf_repo_id,
 )
+
+_mcp_import_error: ImportError | None = None
+try:
+    from mcp.server.mcpserver import MCPServer
+    from mcp.server.mcpserver.exceptions import ToolError
+    from mcp.server.transport_security import TransportSecuritySettings
+except ImportError as exc:  # pragma: no cover - optional extra
+    _mcp_import_error = exc
+    MCPServer = None  # type: ignore[assignment,misc]
+    ToolError = RuntimeError  # type: ignore[assignment,misc]
+    TransportSecuritySettings = None  # type: ignore[assignment,misc]
+
+if TYPE_CHECKING:
+    import pandas as pd
+
+    from .generate import Generator
 
 ASGIReceive = Callable[[], Awaitable[dict[str, Any]]]
 ASGISend = Callable[[dict[str, Any]], Awaitable[None]]
@@ -69,7 +69,9 @@ __all__ = [
 
 _logger = logging.getLogger("deepbioisostere.mcp")
 _CACHE_LOCK = threading.Lock()
+_INFERENCE_LOCK = threading.Lock()
 _INFERENCE_SLOTS = threading.BoundedSemaphore(4)
+_INSPECT_SLOTS = threading.BoundedSemaphore(16)
 _GENERATOR_CACHE: OrderedDict[tuple[tuple[str, ...], str, str, bool], Generator] = (
     OrderedDict()
 )
@@ -78,6 +80,7 @@ MAX_NUM_SAMPLES = 500
 MAX_TOP_K = 200
 MAX_BATCH_SIZE = 100
 MAX_BATCH_TOTAL_SAMPLES = 2000
+MAX_BATCH_TOTAL_SITES = 500
 MAX_SEED = 2**32 - 1
 VALID_FRAG_TYPES = ("all", "train", "val", "test")
 _DEVICE_RE = re.compile(r"^(?:cpu|mps|cuda(?::\d+)?)$")
@@ -220,13 +223,22 @@ def _default_http_device() -> str:
     return env_dev or "cpu"
 
 
+def _check_ancestors_not_files(path: Path) -> None:
+    """Reject paths whose existing parent ancestor is a non-directory file."""
+    for ancestor in path.parents:
+        if ancestor.exists():
+            if not ancestor.is_dir():
+                raise ValueError("output_csv parent path points to a non-directory file.")
+            break
+
+
 def _resolve_output_csv(
     output_csv: str | None,
     *,
     allow_file_output: bool,
     output_dir: Path | None,
 ) -> Path | None:
-    """Validate and resolve an optional CSV write target with strict suffix and sandbox guards."""
+    """Validate and resolve an optional CSV write target while preserving the final name for O_NOFOLLOW."""
     if output_csv is None:
         return None
     cleaned = output_csv.strip()
@@ -238,28 +250,70 @@ def _resolve_output_csv(
             "Omit output_csv to receive JSON summaries, or configure "
             "DEEPBIOISOSTERE_MCP_OUTPUT_DIR on the server."
         )
+
+    candidate = Path(cleaned).expanduser()
+    if candidate.name in ("", ".", ".."):
+        raise ValueError("output_csv must name a '.csv' file.")
+
     if output_dir is not None:
         allowed_root = output_dir.expanduser().resolve()
-        candidate = Path(cleaned).expanduser()
         if not candidate.is_absolute():
             candidate = allowed_root / candidate
-        resolved = candidate.resolve()
-        if not resolved.is_relative_to(allowed_root) or resolved == allowed_root:
+        # Resolve only the parent so final-component symlinks remain intact for O_NOFOLLOW.
+        parent_resolved = candidate.parent.resolve()
+        target = parent_resolved / candidate.name
+        if not target.is_relative_to(allowed_root) or target == allowed_root:
             raise ValueError(
                 f"output_csv must stay inside the configured output directory ({allowed_root.name})."
             )
     else:
-        resolved = Path(cleaned).expanduser().resolve()
+        target = candidate.parent.resolve() / candidate.name
 
-    if resolved.suffix.lower() != ".csv":
+    if target.suffix.lower() != ".csv":
         raise ValueError("output_csv must end with '.csv'.")
-    if resolved.exists() and resolved.is_dir():
+    if target.is_symlink():
+        raise ValueError("output_csv must not be a symbolic link.")
+    _check_ancestors_not_files(target)
+    if target.exists() and target.is_dir():
         raise ValueError("output_csv points to an existing directory.")
-    if output_dir is not None and resolved.exists():
+    if output_dir is not None and target.exists():
         raise ValueError(
             "output_csv already exists in the sandbox output directory; choose a fresh filename."
         )
-    return resolved
+    return target
+
+
+def _open_sandbox_csv(out_path: Path, sandbox_root: Path) -> int:
+    """Walk subdirectories relative to an open root fd with O_NOFOLLOW and O_EXCL."""
+    allowed_root = sandbox_root.expanduser().resolve()
+    rel = out_path.relative_to(allowed_root)
+    parts = rel.parts
+    if not parts or any(p in ("", ".", "..") for p in parts):
+        raise ValueError("Invalid sandbox output_csv path.")
+
+    dir_flags = os.O_RDONLY
+    if hasattr(os, "O_DIRECTORY"):
+        dir_flags |= os.O_DIRECTORY
+    if hasattr(os, "O_NOFOLLOW"):
+        dir_flags |= os.O_NOFOLLOW
+
+    cur_fd = os.open(allowed_root, dir_flags)
+    try:
+        for dirname in parts[:-1]:
+            try:
+                os.mkdir(dirname, 0o700, dir_fd=cur_fd)
+            except FileExistsError:
+                pass
+            next_fd = os.open(dirname, dir_flags, dir_fd=cur_fd)
+            os.close(cur_fd)
+            cur_fd = next_fd
+
+        file_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        if hasattr(os, "O_NOFOLLOW"):
+            file_flags |= os.O_NOFOLLOW
+        return os.open(parts[-1], file_flags, 0o600, dir_fd=cur_fd)
+    finally:
+        os.close(cur_fd)
 
 
 def _write_csv_safely(
@@ -268,49 +322,38 @@ def _write_csv_safely(
     *,
     sandbox_root: Path | None,
 ) -> None:
-    """Write a CSV file without following a final symlink, enforcing exclusive create in sandbox mode."""
-    if sandbox_root is not None:
-        allowed_root = sandbox_root.expanduser().resolve()
-        resolved = out_path.resolve()
-        if not resolved.is_relative_to(allowed_root) or resolved == allowed_root:
-            raise ValueError(
-                f"output_csv must stay inside the configured output directory ({allowed_root.name})."
-            )
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    if sandbox_root is not None:
-        allowed_root = sandbox_root.expanduser().resolve()
-        if not out_path.parent.resolve().is_relative_to(allowed_root):
-            raise ValueError("Refusing to write outside the configured output directory.")
-
-    flags = os.O_WRONLY | os.O_CREAT
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
-    if sandbox_root is not None:
-        flags |= os.O_EXCL
-    else:
-        flags |= os.O_TRUNC
-
+    """Write a CSV file without following a final symlink, enforcing exclusive dir_fd create in sandbox mode."""
     try:
-        fd = os.open(out_path, flags, 0o600)
+        if sandbox_root is not None:
+            fd = _open_sandbox_csv(out_path, sandbox_root)
+        else:
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+            if hasattr(os, "O_NOFOLLOW"):
+                flags |= os.O_NOFOLLOW
+            fd = os.open(out_path, flags, 0o600)
     except FileExistsError as exc:
         raise ValueError(
             "output_csv already exists in the sandbox output directory; choose a fresh filename."
         ) from exc
     except OSError as exc:
-        raise ValueError(f"Unable to open output_csv safely: {exc}") from exc
+        _logger.warning("Failed to write output_csv %s: %s", out_path, exc)
+        reason = exc.strerror or type(exc).__name__
+        raise ValueError(f"Unable to write output_csv ({reason}).") from None
 
     with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
         df.to_csv(handle, index=False)
 
 
-def _evict_oldest_generators_locked(max_cached: int) -> None:
+def _evict_oldest_generators(max_cached: int) -> None:
     """Evict cached generators before allocating a new one to avoid 2x peak RAM/VRAM."""
     evicted_cuda = False
-    while len(_GENERATOR_CACHE) >= max_cached:
-        evicted_key, evicted_gen = _GENERATOR_CACHE.popitem(last=False)
-        if evicted_key[1].startswith("cuda"):
-            evicted_cuda = True
-        del evicted_gen
+    with _CACHE_LOCK:
+        while len(_GENERATOR_CACHE) >= max_cached:
+            evicted_key, evicted_gen = _GENERATOR_CACHE.popitem(last=False)
+            if evicted_key[1].startswith("cuda"):
+                evicted_cuda = True
+            del evicted_gen
     gc.collect()
     if evicted_cuda:
         import torch
@@ -328,11 +371,12 @@ def _get_warm_generator(
 ) -> Generator:
     """Return a cached Generator for the requested checkpoint, loading on first use."""
     key = (properties, device, new_frag_type, ablation)
-    if key in _GENERATOR_CACHE:
-        _GENERATOR_CACHE.move_to_end(key)
-        return _GENERATOR_CACHE[key]
+    with _CACHE_LOCK:
+        if key in _GENERATOR_CACHE:
+            _GENERATOR_CACHE.move_to_end(key)
+            return _GENERATOR_CACHE[key]
 
-    _evict_oldest_generators_locked(_max_cached_generators())
+    _evict_oldest_generators(_max_cached_generators())
 
     from .conditioning import Conditioner
     from .generate import Generator
@@ -358,7 +402,8 @@ def _get_warm_generator(
         new_frag_type=new_frag_type,
         logger=_logger.info,
     )
-    _GENERATOR_CACHE[key] = generator
+    with _CACHE_LOCK:
+        _GENERATOR_CACHE[key] = generator
     return generator
 
 
@@ -395,7 +440,14 @@ def inspect_molecule_impl(
     """Inspect a molecule's baseline properties and replaceable BRICS fragments."""
     from .inspect import inspect_molecule
 
-    return inspect_molecule(smiles, allow_name_lookup=resolve_name)
+    if not _INSPECT_SLOTS.acquire(blocking=False):
+        raise ValueError(
+            "Server is busy handling molecule inspection requests; please retry shortly."
+        )
+    try:
+        return inspect_molecule(smiles, allow_name_lookup=resolve_name)
+    finally:
+        _INSPECT_SLOTS.release()
 
 
 def suggest_bioisosteres_impl(
@@ -431,22 +483,28 @@ def suggest_bioisosteres_impl(
     )
     from .utils import set_seed
 
-    mol_info = inspect_molecule(smiles, allow_name_lookup=resolve_name)
-    if not mol_info["can_modify"]:
-        raise ValueError(f"Cannot modify {smiles!r}: {mol_info['reason']}")
-
-    resolved_smi = mol_info["smiles"]
-    if leaving_frag is not None and atom_idx is not None:
-        validate_leaving_fragment(resolved_smi, leaving_frag, atom_idx)
-
     if not _INFERENCE_SLOTS.acquire(blocking=False):
         raise ValueError(
             "Server is busy processing other generation requests; please retry shortly."
         )
     try:
+        mol_info = inspect_molecule(smiles, allow_name_lookup=resolve_name)
+        if not mol_info["can_modify"]:
+            raise ValueError(f"Cannot modify {smiles!r}: {mol_info['reason']}")
+
+        resolved_smi = mol_info["smiles"]
+        if leaving_frag is not None and atom_idx is not None:
+            validate_leaving_fragment(resolved_smi, leaving_frag, atom_idx)
+
         t0 = time.perf_counter()
-        with _CACHE_LOCK:
-            cache_hit = (properties, device, new_frag_type, False) in _GENERATOR_CACHE
+        with _INFERENCE_LOCK:
+            with _CACHE_LOCK:
+                cache_hit = (
+                    properties,
+                    device,
+                    new_frag_type,
+                    False,
+                ) in _GENERATOR_CACHE
             generator = _get_warm_generator(
                 properties, device=device, new_frag_type=new_frag_type
             )
@@ -533,30 +591,52 @@ def batch_optimize_impl(
     from .inspect import enrich_with_deltas, format_generation_records, inspect_molecule
     from .utils import set_seed
 
-    valid_inputs: list[dict[str, Any]] = []
-    skipped: list[dict[str, str]] = []
-    for smi in smiles_list:
-        try:
-            info = inspect_molecule(smi, allow_name_lookup=resolve_name)
-        except ValueError as exc:
-            skipped.append({"smiles": smi, "reason": str(exc)})
-            continue
-        if not info["can_modify"]:
-            skipped.append({"smiles": smi, "reason": info["reason"]})
-            continue
-        valid_inputs.append(info)
-
-    if not valid_inputs:
-        raise ValueError("No valid modifiable molecules in smiles_list.")
-
     if not _INFERENCE_SLOTS.acquire(blocking=False):
         raise ValueError(
             "Server is busy processing other generation requests; please retry shortly."
         )
     try:
+        valid_inputs: list[tuple[int, dict[str, Any]]] = []
+        skipped: list[dict[str, Any]] = []
+        total_sites = 0
+        for orig_idx, smi in enumerate(smiles_list):
+            try:
+                info = inspect_molecule(smi, allow_name_lookup=resolve_name)
+            except ValueError as exc:
+                skipped.append(
+                    {"input_index": orig_idx, "query": smi, "smiles": smi, "reason": str(exc)}
+                )
+                continue
+            if not info["can_modify"]:
+                skipped.append(
+                    {
+                        "input_index": orig_idx,
+                        "query": smi,
+                        "smiles": smi,
+                        "reason": info["reason"],
+                    }
+                )
+                continue
+            total_sites += info["num_replaceable_fragments"]
+            if total_sites > MAX_BATCH_TOTAL_SITES:
+                raise ValueError(
+                    f"Batch exceeds maximum replaceable-site budget ({MAX_BATCH_TOTAL_SITES}); "
+                    "split into smaller batches."
+                )
+            valid_inputs.append((orig_idx, info))
+
+        if not valid_inputs:
+            raise ValueError("No valid modifiable molecules in smiles_list.")
+
         t0 = time.perf_counter()
-        with _CACHE_LOCK:
-            cache_hit = (properties, device, new_frag_type, False) in _GENERATOR_CACHE
+        with _INFERENCE_LOCK:
+            with _CACHE_LOCK:
+                cache_hit = (
+                    properties,
+                    device,
+                    new_frag_type,
+                    False,
+                ) in _GENERATOR_CACHE
             generator = _get_warm_generator(
                 properties, device=device, new_frag_type=new_frag_type
             )
@@ -564,7 +644,7 @@ def batch_optimize_impl(
             if seed is not None:
                 set_seed(seed)
             df = generator.generate(
-                [(item["smiles"], dict(normalized_targets)) for item in valid_inputs]
+                [(item["smiles"], dict(normalized_targets)) for _, item in valid_inputs]
             )
         elapsed_s = round(time.perf_counter() - t0, 2)
     finally:
@@ -575,20 +655,21 @@ def batch_optimize_impl(
         enriched = enrich_with_deltas(df)
         _write_csv_safely(enriched, out_path, sandbox_root=output_dir)
         if expose_local_paths:
-            output_csv_reported = str(out_path.resolve())
+            output_csv_reported = str(out_path)
         elif output_dir is not None:
             output_csv_reported = str(
-                out_path.resolve().relative_to(output_dir.expanduser().resolve())
+                out_path.relative_to(output_dir.expanduser().resolve())
             )
         else:
             output_csv_reported = out_path.name
 
     per_molecule: list[dict[str, Any]] = []
-    for idx, item in enumerate(valid_inputs):
-        sub = df[df["INPUT-MOL-IDX"] == idx] if not df.empty else df
+    for gen_idx, (orig_idx, item) in enumerate(valid_inputs):
+        sub = df[df["INPUT-MOL-IDX"] == gen_idx] if not df.empty else df
         per_molecule.append(
             {
-                "input_index": idx,
+                "input_index": orig_idx,
+                "query": item["query"],
                 "input_smiles": item["smiles"],
                 "baseline_properties": item["properties"],
                 "num_generated": len(sub),
@@ -612,18 +693,26 @@ def batch_optimize_impl(
 def build_transport_security(host: str) -> TransportSecuritySettings | None:
     """Return MCP TransportSecuritySettings for Streamable HTTP based on host and env vars."""
     _require_mcp()
-    allowed_hosts_raw = os.environ.get("DEEPBIOISOSTERE_MCP_ALLOWED_HOSTS", "").strip()
-    allowed_origins_raw = os.environ.get(
-        "DEEPBIOISOSTERE_MCP_ALLOWED_ORIGINS", ""
-    ).strip()
+    allowed_hosts = [
+        h.strip()
+        for h in os.environ.get("DEEPBIOISOSTERE_MCP_ALLOWED_HOSTS", "").split(",")
+        if h.strip()
+    ]
+    allowed_origins = [
+        o.strip()
+        for o in os.environ.get("DEEPBIOISOSTERE_MCP_ALLOWED_ORIGINS", "").split(",")
+        if o.strip()
+    ]
 
-    if allowed_hosts_raw or allowed_origins_raw:
-        allowed_hosts = [
-            h.strip() for h in allowed_hosts_raw.split(",") if h.strip()
-        ]
-        allowed_origins = [
-            o.strip() for o in allowed_origins_raw.split(",") if o.strip()
-        ]
+    if allowed_hosts or allowed_origins:
+        if not allowed_hosts:
+            if host in _LOOPBACK_HOSTS:
+                allowed_hosts = ["127.0.0.1:*", "localhost:*", "[::1]:*"]
+            else:
+                raise ValueError(
+                    "DEEPBIOISOSTERE_MCP_ALLOWED_HOSTS must be set when "
+                    "DEEPBIOISOSTERE_MCP_ALLOWED_ORIGINS is configured on a non-loopback host."
+                )
         return TransportSecuritySettings(
             enable_dns_rebinding_protection=True,
             allowed_hosts=allowed_hosts,

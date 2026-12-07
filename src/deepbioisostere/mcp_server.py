@@ -231,6 +231,11 @@ def _resolve_output_csv(
             "Server-side output_csv writes are disabled in HTTP mode; "
             "omit output_csv to receive JSON summaries."
         )
+    if os.environ.get("DEEPBIOISOSTERE_MCP_OUTPUT_DIR", "").strip():
+        raise ValueError(
+            "DEEPBIOISOSTERE_MCP_OUTPUT_DIR was removed in v1.2.1; unset it to allow "
+            "local stdio CSV writes or omit output_csv to receive JSON summaries."
+        )
 
     candidate = Path(cleaned).expanduser()
     if candidate.name in ("", ".", "..") or candidate.suffix.lower() != ".csv":
@@ -544,6 +549,7 @@ def batch_optimize_impl(
     resolve_name: bool = False,
     *,
     allow_file_output: bool = True,
+    expose_local_paths: bool = True,
 ) -> dict[str, Any]:
     """Optimize a batch of molecules, optionally write a local CSV, and return compact summaries."""
     if not smiles_list:
@@ -611,9 +617,14 @@ def batch_optimize_impl(
             }
         )
 
+    reported_csv = (
+        (str(out_path) if expose_local_paths else out_path.name)
+        if out_path is not None
+        else None
+    )
     return {
         "targets": normalized_targets,
-        "output_csv": str(out_path) if out_path is not None else None,
+        "output_csv": reported_csv,
         "cache_hit": cache_hit,
         "elapsed_seconds": elapsed_s,
         "total_inputs": len(smiles_list),
@@ -654,6 +665,7 @@ def build_transport_security(host: str) -> TransportSecuritySettings | None:
         )
 
     if host in _LOOPBACK_HOSTS:
+        # Let MCP 2.x auto-enable its strict loopback allowlists.
         return None
 
     _logger.warning(
@@ -708,8 +720,8 @@ def wrap_bearer_auth(asgi_app: ASGIApp, api_key: str | None) -> ASGIApp:
 
 def create_server(
     *,
-    allow_file_output: bool = True,
-    expose_local_paths: bool = True,
+    allow_file_output: bool = False,
+    expose_local_paths: bool = False,
     locked_device: str | None = None,
 ) -> MCPServer:
     """Create and configure a DeepBioisostere MCPServer instance."""
@@ -830,6 +842,7 @@ def create_server(
                 seed=seed,
                 resolve_name=resolve_name,
                 allow_file_output=allow_file_output,
+                expose_local_paths=expose_local_paths,
             )
         except (ValueError, AssetError) as exc:
             raise ToolError(str(exc)) from None

@@ -401,10 +401,15 @@ class TestMcpServer:
             expose_local_paths=True
         )
 
-        # HTTP mode unconditionally disables server-side CSV writes.
+        # HTTP mode unconditionally disables server-side CSV writes, and retired env var fails closed.
         with pytest.raises(ValueError, match="disabled in HTTP mode"):
             mcp_mod._resolve_output_csv("results.csv", allow_file_output=False)
         assert mcp_mod._resolve_output_csv(None, allow_file_output=False) is None
+
+        monkeypatch.setenv("DEEPBIOISOSTERE_MCP_OUTPUT_DIR", str(tmp_path))
+        with pytest.raises(ValueError, match="removed in v1.2.1"):
+            mcp_mod._resolve_output_csv("results.csv", allow_file_output=True)
+        monkeypatch.delenv("DEEPBIOISOSTERE_MCP_OUTPUT_DIR")
 
         # Local stdio mode enforces .csv suffix, no NUL bytes, no symlinks, no directories/file ancestors.
         with pytest.raises(ValueError, match="NUL"):

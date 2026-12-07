@@ -25,6 +25,7 @@ import re
 import sys
 import threading
 import time
+import uuid
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable
 from pathlib import Path
@@ -232,6 +233,18 @@ def _check_ancestors_not_files(path: Path) -> None:
             break
 
 
+def _check_sandbox_dir_fd_support() -> None:
+    """Ensure the platform supports dir_fd operations required for race-free sandbox writes."""
+    if any(
+        fn not in os.supports_dir_fd
+        for fn in (os.open, os.mkdir, os.link, os.unlink)
+    ):
+        raise ValueError(
+            "Sandbox output_csv writes require POSIX dir_fd support; "
+            "omit output_csv to receive JSON summaries."
+        )
+
+
 def _resolve_output_csv(
     output_csv: str | None,
     *,
@@ -258,6 +271,7 @@ def _resolve_output_csv(
         raise ValueError("output_csv must name a '.csv' file.")
 
     if output_dir is not None:
+        _check_sandbox_dir_fd_support()
         allowed_root = output_dir.expanduser().resolve()
         _check_ancestors_not_files(allowed_root)
         if allowed_root.exists() and not allowed_root.is_dir():
@@ -288,26 +302,21 @@ def _resolve_output_csv(
     return target
 
 
-def _open_sandbox_csv(out_path: Path, sandbox_root: Path) -> tuple[int, int, str]:
-    """Walk subdirectories relative to an open root fd with O_NOFOLLOW and O_EXCL.
+def _open_sandbox_csv(
+    out_path: Path, sandbox_root: Path
+) -> tuple[int, int, str, str]:
+    """Walk subdirectories relative to an open root fd and create a private temp file.
 
-    Returns ``(file_fd, parent_dir_fd, filename)`` so callers can clean up
-    via ``os.unlink(filename, dir_fd=parent_dir_fd)`` if writing fails.
+    Returns ``(tmp_fd, parent_dir_fd, tmp_name, final_name)`` so callers write
+    completely to ``tmp_name``, publish atomically via ``os.link`` (no-overwrite),
+    and always unlink only ``tmp_name``.
     """
+    _check_sandbox_dir_fd_support()
     allowed_root = sandbox_root.expanduser().resolve()
     rel = out_path.relative_to(allowed_root)
     parts = rel.parts
     if not parts or any(p in ("", ".", "..") for p in parts):
         raise ValueError("Invalid sandbox output_csv path.")
-    if (
-        os.open not in os.supports_dir_fd
-        or os.mkdir not in os.supports_dir_fd
-        or os.unlink not in os.supports_dir_fd
-    ):
-        raise ValueError(
-            "Sandbox output_csv writes require POSIX dir_fd support; "
-            "omit output_csv to receive JSON summaries."
-        )
 
     allowed_root.mkdir(parents=True, exist_ok=True)
     file_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
@@ -331,8 +340,9 @@ def _open_sandbox_csv(out_path: Path, sandbox_root: Path) -> tuple[int, int, str
             os.close(cur_fd)
             cur_fd = next_fd
 
-        file_fd = os.open(parts[-1], file_flags, 0o600, dir_fd=cur_fd)
-        return file_fd, cur_fd, parts[-1]
+        tmp_name = f".deepbioisostere.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+        file_fd = os.open(tmp_name, file_flags, 0o600, dir_fd=cur_fd)
+        return file_fd, cur_fd, tmp_name, parts[-1]
     except BaseException:
         os.close(cur_fd)
         raise
@@ -344,22 +354,21 @@ def _write_csv_safely(
     *,
     sandbox_root: Path | None,
 ) -> None:
-    """Write a CSV file without following a final symlink, cleaning up via dir_fd on write errors."""
+    """Write a CSV file without following symlinks; in sandbox mode publish atomically via dir_fd link."""
     parent_fd: int | None = None
-    filename = out_path.name
+    tmp_name: str | None = None
+    final_name = out_path.name
     try:
         if sandbox_root is not None:
-            fd, parent_fd, filename = _open_sandbox_csv(out_path, sandbox_root)
+            fd, parent_fd, tmp_name, final_name = _open_sandbox_csv(
+                out_path, sandbox_root
+            )
         else:
             out_path.parent.mkdir(parents=True, exist_ok=True)
             flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
             if hasattr(os, "O_NOFOLLOW"):
                 flags |= os.O_NOFOLLOW
             fd = os.open(out_path, flags, 0o600)
-    except FileExistsError as exc:
-        raise ValueError(
-            "output_csv already exists in the sandbox output directory; choose a fresh filename."
-        ) from exc
     except OSError as exc:
         _logger.warning("Failed to open output_csv %s: %s", out_path, exc)
         reason = exc.strerror or type(exc).__name__
@@ -368,17 +377,29 @@ def _write_csv_safely(
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
             df.to_csv(handle, index=False)
-    except OSError as exc:
-        if parent_fd is not None:
+        if parent_fd is not None and tmp_name is not None:
             try:
-                os.unlink(filename, dir_fd=parent_fd)
-            except OSError:
-                pass
+                os.link(
+                    tmp_name,
+                    final_name,
+                    src_dir_fd=parent_fd,
+                    dst_dir_fd=parent_fd,
+                )
+            except FileExistsError as exc:
+                raise ValueError(
+                    "output_csv already exists in the sandbox output directory; choose a fresh filename."
+                ) from exc
+    except OSError as exc:
         _logger.warning("Failed while writing output_csv %s: %s", out_path, exc)
         reason = exc.strerror or type(exc).__name__
         raise ValueError(f"Unable to write output_csv ({reason}).") from None
     finally:
         if parent_fd is not None:
+            if tmp_name is not None:
+                try:
+                    os.unlink(tmp_name, dir_fd=parent_fd)
+                except OSError:
+                    pass
             os.close(parent_fd)
 
 

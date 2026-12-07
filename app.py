@@ -23,10 +23,16 @@ import uvicorn
 from fastapi import FastAPI
 from rdkit import Chem
 from rdkit.Chem import Draw, FragmentMatcher
+from starlette.routing import Route
 
 from deepbioisostere.assets import AVAILABLE_PROPERTY_SETS
 from deepbioisostere.inspect import inspect_molecule as _inspect_molecule
-from deepbioisostere.mcp_server import create_server, suggest_bioisosteres_impl
+from deepbioisostere.mcp_server import (
+    build_transport_security,
+    create_server,
+    suggest_bioisosteres_impl,
+    wrap_bearer_auth,
+)
 
 DEFAULT_SMILES = "Cc1ccc2cnc(N(C)CCc3ccccn3)nc2c1"
 OBJECTIVE_LABELS = [" + ".join(combo) for combo in AVAILABLE_PROPERTY_SETS]
@@ -160,19 +166,21 @@ def _draw_candidates_grid(candidates: list[dict[str, Any]]):
     )
 
 
-def inspect_compound(smiles: str | None) -> tuple[Any, dict[str, Any], pd.DataFrame]:
-    """Validate a SMILES string, compute baseline properties, and list replaceable BRICS fragments."""
+def inspect_compound(
+    smiles: str | None, resolve_name: bool = False
+) -> tuple[Any, dict[str, Any], pd.DataFrame]:
+    """Validate a SMILES string (or opt-in public name), compute baseline properties, and list replaceable BRICS fragments."""
     cleaned = (smiles or "").strip()
     if not cleaned:
         raise gr.Error("Please enter a SMILES string.")
     try:
-        info = _inspect_molecule(cleaned)
+        info = _inspect_molecule(cleaned, allow_name_lookup=bool(resolve_name))
     except ValueError as exc:
         raise gr.Error(str(exc)) from None
 
     props = info["properties"]
     img = _draw_mol_image(
-        info["canonical_smiles"],
+        info["smiles"],
         legend=(
             f"logP={props['logp']:.2f}  MW={props['mw']:.1f}  "
             f"QED={props['qed']:.2f}  SA={props['sa']:.2f}"
@@ -182,6 +190,7 @@ def inspect_compound(smiles: str | None) -> tuple[Any, dict[str, Any], pd.DataFr
         {
             "fragment_smiles": f["fragment_smiles"],
             "anchor_atom_idx": f["anchor_atom_idx"],
+            "pinnable": f["pinnable"],
             "num_heavy_atoms": f["num_heavy_atoms"],
             "num_attachments": f["num_attachments"],
         }
@@ -192,6 +201,7 @@ def inspect_compound(smiles: str | None) -> tuple[Any, dict[str, Any], pd.DataFr
         columns=[
             "fragment_smiles",
             "anchor_atom_idx",
+            "pinnable",
             "num_heavy_atoms",
             "num_attachments",
         ],
@@ -204,11 +214,12 @@ def run_bioisosteric_replacement(
     objective: str | None,
     delta_1: float | None,
     delta_2: float | None,
-    num_samples: int = 20,
-    top_k: int = 9,
+    num_samples: int | None = 20,
+    top_k: int | None = 9,
     leaving_frag: str | None = "",
     atom_idx_text: str | None = "",
     seed_text: str | None = "",
+    resolve_name: bool = False,
 ) -> tuple[Any, str, Any, pd.DataFrame, str]:
     """Generate bioisosteric analogs toward the selected property objective and target deltas."""
     cleaned_smiles = (smiles or "").strip()
@@ -218,8 +229,12 @@ def run_bioisosteric_replacement(
         raise gr.Error("Please select a property objective.")
     if delta_1 is None:
         raise gr.Error("Please enter Target delta 1.")
+    if num_samples is None or top_k is None:
+        raise gr.Error("Please specify valid integer values for Samples and Top-k.")
 
     props = [p.strip().lower() for p in objective.split("+") if p.strip()]
+    if not props:
+        raise gr.Error(f"Invalid property objective: {objective!r}.")
     targets: dict[str, float] = {props[0]: float(delta_1)}
     if len(props) > 1:
         targets[props[1]] = 0.0 if delta_2 is None else float(delta_2)
@@ -251,6 +266,7 @@ def run_bioisosteric_replacement(
             atom_idx=pinned_idx,
             device=_default_device(),
             seed=seed,
+            resolve_name=bool(resolve_name),
         )
     except ValueError as exc:
         raise gr.Error(str(exc)) from None
@@ -259,7 +275,7 @@ def run_bioisosteric_replacement(
     inp = result["input"]
     in_props = inp["properties"]
 
-    # Highlight the pinned leaving fragment, or the top #1 analog's replaced fragment on the input.
+    # Highlight using the input SMILES atom order so pinned anchor_atom_idx matches exactly.
     hl_leaving = pinned_frag or (
         candidates[0]["leaving_fragment"] if candidates else None
     )
@@ -273,7 +289,7 @@ def run_bioisosteric_replacement(
         )
     )
     input_img = _draw_mol_image(
-        inp["canonical_smiles"],
+        inp["smiles"],
         highlight_frag=hl_leaving,
         anchor_atom_idx=pinned_idx,
         highlight_color=_LEAVING_COLOR,
@@ -334,19 +350,23 @@ def build_demo() -> gr.Blocks:
             with gr.Row():
                 with gr.Column(scale=1):
                     smiles_in = gr.Textbox(
-                        label="Input SMILES, drug name, or ChEMBL ID",
+                        label="Input SMILES (or enable public name lookup below)",
                         value=DEFAULT_SMILES,
-                        placeholder="e.g. ensitrelvir, imatinib, CHEMBL5434005, or SMILES",
+                        placeholder="e.g. Cc1ccc2cnc(N(C)CCc3ccccn3)nc2c1",
+                    )
+                    resolve_name_in = gr.Checkbox(
+                        label="Resolve public drug name / ChEMBL ID via PubChem/ChEMBL",
+                        value=False,
                     )
                     gr.Examples(
                         examples=[
-                            [DEFAULT_SMILES],
-                            ["ensitrelvir"],
-                            ["CHEMBL5434005"],
-                            ["imatinib"],
+                            [DEFAULT_SMILES, False],
+                            ["ensitrelvir", True],
+                            ["CHEMBL5434005", True],
+                            ["imatinib", True],
                         ],
-                        inputs=[smiles_in],
-                        label="Quick examples (SMILES, drug name, or ChEMBL ID)",
+                        inputs=[smiles_in, resolve_name_in],
+                        label="Quick examples (SMILES local-only, or opt-in public name/ChEMBL lookup)",
                     )
                     objective_in = gr.Dropdown(
                         label="Property objective (published checkpoints)",
@@ -411,6 +431,7 @@ def build_demo() -> gr.Blocks:
                     leaving_in,
                     atom_idx_in,
                     seed_in,
+                    resolve_name_in,
                 ],
                 outputs=[
                     input_mol_out,
@@ -425,9 +446,13 @@ def build_demo() -> gr.Blocks:
         with gr.Tab("Inspect Molecule & BRICS Fragments"):
             with gr.Row():
                 inspect_smiles_in = gr.Textbox(
-                    label="Input SMILES, drug name, or ChEMBL ID",
+                    label="Input SMILES (or enable public name lookup)",
                     value=DEFAULT_SMILES,
-                    placeholder="e.g. ensitrelvir, imatinib, CHEMBL5434005, or SMILES",
+                    placeholder="e.g. Cc1ccc2cnc(N(C)CCc3ccccn3)nc2c1",
+                )
+                inspect_resolve_in = gr.Checkbox(
+                    label="Resolve public name / ChEMBL ID",
+                    value=False,
                 )
                 inspect_btn = gr.Button("Inspect Molecule", variant="secondary")
             with gr.Row():
@@ -437,7 +462,7 @@ def build_demo() -> gr.Blocks:
 
             inspect_btn.click(
                 fn=inspect_compound,
-                inputs=[inspect_smiles_in],
+                inputs=[inspect_smiles_in, inspect_resolve_in],
                 outputs=[mol_img_out, inspect_json_out, frags_out],
                 api_name="inspect_molecule",
             )
@@ -452,7 +477,13 @@ def build_app(*, host: str = "127.0.0.1") -> FastAPI:
         expose_local_paths=False,
         locked_device=_default_device(),
     )
-    mcp_http = http_mcp.streamable_http_app(streamable_http_path="/", host=host)
+    transport_security = build_transport_security(host)
+    mcp_http = http_mcp.streamable_http_app(
+        streamable_http_path="/mcp",
+        host=host,
+        transport_security=transport_security,
+    )
+    api_key = os.environ.get("DEEPBIOISOSTERE_MCP_API_KEY", "").strip() or None
 
     @contextlib.asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -460,7 +491,11 @@ def build_app(*, host: str = "127.0.0.1") -> FastAPI:
             yield
 
     fastapi_app = FastAPI(title="DeepBioisostere", lifespan=lifespan)
-    fastapi_app.mount("/mcp", mcp_http)
+    # Register exact /mcp and /mcp/ ASGI routes ahead of Gradio's root "/" mount
+    # so slashless POST /mcp is never intercepted with 404 by Gradio.
+    mcp_endpoint = wrap_bearer_auth(mcp_http.routes[0].endpoint, api_key)
+    fastapi_app.router.routes.append(Route("/mcp", endpoint=mcp_endpoint))
+    fastapi_app.router.routes.append(Route("/mcp/", endpoint=mcp_endpoint))
     demo = build_demo()
     return gr.mount_gradio_app(fastapi_app, demo, path="/")
 

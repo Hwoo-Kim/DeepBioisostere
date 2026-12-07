@@ -247,10 +247,11 @@ library on every step.
 ### 1. Local MCP server (Claude, Codex & Antigravity)
 
 Install the optional MCP dependency and start the warm server (keeps loaded
-checkpoints and the 140,096-fragment library in memory across tool calls; the
-server itself makes zero outbound network calls for valid SMILES — pair with a
-local or enterprise zero-retention LLM, or use the offline CLI / web UI, for
-proprietary series):
+checkpoints and the 140,096-fragment library in memory across tool calls;
+SMILES inputs are parsed locally by default with zero public name lookups, and
+once model assets are cached or pre-fetched with `deepbioisostere download --all`,
+the server makes zero outbound network calls — pair with a local or enterprise
+zero-retention LLM, or use the offline CLI / web UI, for proprietary series):
 
 ```bash
 pip install "deepbioisostere[mcp]"
@@ -264,7 +265,7 @@ deepbioisostere-mcp
   "mcpServers": {
     "deepbioisostere": {
       "command": "uvx",
-      "args": ["--from", "deepbioisostere[mcp]", "deepbioisostere-mcp"]
+      "args": ["--python", "3.12", "--from", "deepbioisostere[mcp]", "deepbioisostere-mcp"]
     }
   }
 }
@@ -275,32 +276,34 @@ deepbioisostere-mcp
 ```toml
 [mcp_servers.deepbioisostere]
 command = "uvx"
-args = ["--from", "deepbioisostere[mcp]", "deepbioisostere-mcp"]
+args = ["--python", "3.12", "--from", "deepbioisostere[mcp]", "deepbioisostere-mcp"]
 tool_timeout_sec = 180
 ```
 
 Exposed MCP tools:
 
 - `list_supported_objectives` — returns the 7 published property combinations and cache state
-- `inspect_molecule` — validates a SMILES (or resolves a drug name / ChEMBL ID), computes baseline `logP`, `MW`, `QED`, `SA`, and lists replaceable BRICS fragments with `anchor_atom_idx`
+- `inspect_molecule` — validates a SMILES locally (or resolves a public drug name / ChEMBL ID when `resolve_name=true`), computes baseline `logP`, `MW`, `QED`, `SA`, and lists replaceable BRICS fragments with `anchor_atom_idx` and `pinnable`
 - `suggest_bioisosteres` — runs autonomous or site-pinned replacement and returns compact top-k JSON with property deltas (`deltas.*`)
-- `batch_optimize` — writes full enriched results to CSV and returns per-molecule top-k summaries
+- `batch_optimize` — optimizes up to 100 molecules (total samples ≤ 2,000), optionally writes enriched `.csv` results when `output_csv` is given, and returns per-molecule top-k summaries
 
 For persistent or remote deployments over Streamable HTTP (keeps the warm cache
 alive across client restarts; server-side CSV writes are disabled in HTTP mode
-unless `DEEPBIOISOSTERE_MCP_OUTPUT_DIR` is set to a sandbox directory):
+unless `DEEPBIOISOSTERE_MCP_OUTPUT_DIR` is set to a sandbox directory; for
+non-loopback hosts, configure `DEEPBIOISOSTERE_MCP_ALLOWED_HOSTS` and
+`DEEPBIOISOSTERE_MCP_API_KEY` or place behind an authenticating reverse proxy):
 
 ```bash
 deepbioisostere-mcp --transport streamable-http --host 127.0.0.1 --port 8765
 ```
 
-For air-gapped or strictly proprietary workflows, set `DEEPBIOISOSTERE_OFFLINE=1`
-after pre-fetching assets with `deepbioisostere download --all` to disable all
-external PubChem/ChEMBL name lookups as well.
+For air-gapped or strictly proprietary workflows, pre-fetch assets with
+`deepbioisostere download --all` and set `DEEPBIOISOSTERE_OFFLINE=1` to block
+both Hugging Face downloads and opt-in PubChem/ChEMBL lookups.
 
 ### 2. Open-source Agent Skill (`SKILL.md`)
 
-An open-source Agent Skill lives at [`skills/deepbioisostere/SKILL.md`](skills/deepbioisostere/SKILL.md)
+An open-source Agent Skill lives at [`skills/deepbioisostere/SKILL.md`](https://github.com/Hwoo-Kim/DeepBioisostere/blob/master/skills/deepbioisostere/SKILL.md)
 and follows the shared `SKILL.md` format supported by **Antigravity**, **Codex**,
 and **Claude Code**. Copy or symlink `skills/deepbioisostere` into your agent's
 skills folder:
@@ -309,13 +312,16 @@ skills folder:
 - **Codex**: `~/.agents/skills/deepbioisostere` (or project `.agents/skills/deepbioisostere`)
 - **Claude Code**: `~/.claude/skills/deepbioisostere` (or project `.claude/skills/deepbioisostere`)
 
-### 3. Hosted Web UI + Remote MCP (zero local install)
+### 3. Hosted Web UI + Remote MCP (`app.py`)
 
-[`app.py`](app.py) serves a Gradio web UI at `/` and a native MCP 2.x
+[`app.py`](https://github.com/Hwoo-Kim/DeepBioisostere/blob/master/app.py) serves a Gradio web UI at `/` and a native MCP 2.x
 Streamable HTTP endpoint at `/mcp` from one process sharing the same warm
-checkpoint cache — ready for Hugging Face Spaces or Modal:
+checkpoint cache — ready for Hugging Face Spaces or Modal. Run from a repository
+checkout:
 
 ```bash
+git clone --depth 1 https://github.com/Hwoo-Kim/DeepBioisostere.git
+cd DeepBioisostere
 pip install "deepbioisostere[app]"
 python app.py
 ```

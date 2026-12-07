@@ -1,3 +1,5 @@
+import io
+import logging
 import math
 import os
 import pickle
@@ -21,6 +23,7 @@ from .feature import from_mol
 from .model import DeepBioisostere
 
 mp.set_sharing_strategy("file_system")
+logger = logging.getLogger(__name__)
 
 
 COLS = [
@@ -426,7 +429,7 @@ class InferenceDataset(Dataset):
             try:
                 data = self.set_leaving_frag(data, idx)
             except Exception as e:
-                print(e)
+                logger.debug("set_leaving_frag failed: %s", e)
                 return None
 
         if data is None:
@@ -489,10 +492,11 @@ class InferenceDataset(Dataset):
             ):
                 break
         else:
-            print("Specified atom is not a member of the given fragment.")
-            print(f"original_smi: {original_smi}")
-            print(f"leaving_frag_smi: {leaving_frag_smi}")
-            print(f"atom_idx: {atom_idx}\n")
+            logger.debug(
+                "Specified atom %s is not a member of fragment %s",
+                atom_idx,
+                leaving_frag_smi,
+            )
             return None
 
         # Remove dummy atoms, which are adjacent atoms of target subgraph
@@ -522,9 +526,7 @@ class InferenceDataset(Dataset):
         for frag in involved_frag_idxs:
             involved_atoms.extend(frag_atom_indice[frag])
         if sorted(involved_atoms) != match:
-            print("Error occured when retrieving a subgraph.")
-            print("Please check whether the subgraph is allowed.")
-            print(f"Match: {match}")
+            logger.debug("Error retrieving subgraph for match %s", match)
             return None
 
         # Get subgraph index -> subgraph_idx
@@ -539,13 +541,11 @@ class InferenceDataset(Dataset):
             if frags_in_subgraph == involved_frag_idxs:
                 break
         else:
-            print("Error occured when retrieving a subgraph.")
-            print("Please check whether the subgraph is allowed.")
-            print(f"original_smi: {original_smi}")
-            print(f"leaving_frag_smi: {leaving_frag_smi}")
-            print(f"involved_frag_idxs: {involved_frag_idxs}")
-            print(f"data.allowed_subgraph: {data.allowed_subgraph.tolist()}")
-            print(f"data.allowed_subgraph_idx: {data.allowed_subgraph_idx.tolist()}\n")
+            logger.debug(
+                "Requested fragment %s (frags %s) is not an allowed subgraph",
+                leaving_frag_smi,
+                involved_frag_idxs,
+            )
             return None
 
         # Set data attributes
@@ -575,7 +575,7 @@ class InferenceDataset(Dataset):
             return None
 
         if verbose:
-            print("broken_mol:", Chem.MolToSmiles(broken_mol))
+            logger.info("broken_mol: %s", Chem.MolToSmiles(broken_mol))
 
         # Get atom-fragment index mapping
         atom_frag_indice_w_dummy = torch.zeros(broken_mol.GetNumAtoms()).long()
@@ -737,13 +737,38 @@ _LEGACY_PICKLE_MODULES = {
 }
 
 
+_ALLOWED_PICKLE_CLASSES = frozenset(
+    {
+        ("collections", "OrderedDict"),
+        ("deepbioisostere.data", "PairData"),
+        ("torch._utils", "_rebuild_tensor_v2"),
+        ("torch._utils", "_rebuild_tensor_v3"),
+        ("torch_geometric.data.data", "DataEdgeAttr"),
+        ("torch_geometric.data.data", "DataTensorAttr"),
+        ("torch_geometric.data.storage", "GlobalStorage"),
+        ("torch_geometric.data.storage", "NodeStorage"),
+        ("torch_geometric.data.storage", "EdgeStorage"),
+    }
+)
+
+
+def _safe_load_storage_from_bytes(blob: bytes):
+    """Load serialized tensor storage strictly with weights_only=True."""
+    return torch.load(io.BytesIO(blob), map_location="cpu", weights_only=True)
+
+
 class _LegacyUnpickler(pickle.Unpickler):
-    """Unpickler that resolves pre-package module paths to their new homes."""
+    """Restricted unpickler that resolves pre-package module paths safely."""
 
     def find_class(self, module: str, name: str):
-        return super().find_class(
-            _LEGACY_PICKLE_MODULES.get(module, module), name
-        )
+        mapped = _LEGACY_PICKLE_MODULES.get(module, module)
+        if (mapped, name) == ("torch.storage", "_load_from_bytes"):
+            return _safe_load_storage_from_bytes
+        if (mapped, name) not in _ALLOWED_PICKLE_CLASSES:
+            raise pickle.UnpicklingError(
+                f"Disallowed class in fragment cache pickle: {mapped}.{name}"
+            )
+        return super().find_class(mapped, name)
 
 
 def _load_frag_cache(path: Union[str, Path]):
@@ -813,19 +838,19 @@ class FragmentLibrary(Dataset):
             if need_maskings:
                 missing = f"{missing} and " if missing else ""
                 missing += cls.FRAG_BRICS_MASKINGS
-            print(f"Fragment library tensor cache not found ({missing}).")
-            print("Building it from the fragment library csv. This parses all")
-            print("140,096 insertion fragments and takes on the order of an")
-            print("hour; it happens once, and the result is cached next to the")
-            print("csv. Downloading frag_features.pkl instead is much faster:")
-            print("  deepbioisostere download --all")
+            logger.info(
+                "Fragment library tensor cache not found (%s). Building it from "
+                "fragment_library.csv (140,096 fragments; ~1 hour on CPU). "
+                "Run `deepbioisostere download --all` to fetch frag_features.pkl instead.",
+                missing,
+            )
 
             from .fragment_library.parse_fragments import FragLibProcessor
 
             FragLibProcessor.process_frag_library(
                 frag_lib_dir=data_dir, num_cores=num_cores
             )
-            print("Fragment library parsing has been done.")
+            logger.info("Fragment library parsing has been done.")
 
         smi_to_frag_features = _load_frag_cache(  # Dict[SMILES, PairData]
             frag_feature_path

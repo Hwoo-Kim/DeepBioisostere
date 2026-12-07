@@ -160,6 +160,11 @@ def generate(
         None, help="Fragment library directory. Defaults to cache/Hub."
     ),
     seed: Optional[int] = typer.Option(None, help="Random seed."),
+    resolve_name: bool = typer.Option(
+        False,
+        "--resolve-name",
+        help="Allow public PubChem/ChEMBL lookup when an input is not a SMILES.",
+    ),
     quiet: bool = typer.Option(
         False,
         "--quiet",
@@ -196,20 +201,45 @@ def generate(
     from .assets import AssetError
     from .conditioning import Conditioner
     from .generate import Generator
-    from .inspect import enrich_with_deltas, format_generation_records, inspect_molecule
+    from .inspect import (
+        enrich_with_deltas,
+        format_generation_records,
+        inspect_molecule,
+        validate_leaving_fragment,
+    )
     from .model import DeepBioisostere
     from .utils import set_seed
 
     # Validate SMILES upfront before paying model/fragment-library load cost.
+    # For multi-molecule batches, skip unmodifiable entries with a stderr warning
+    # so one bad molecule does not abort the entire batch.
     inspected: list[dict] = []
+    skipped: list[dict[str, str]] = []
     for smi in inputs:
         try:
-            info_dict = inspect_molecule(smi)
+            info_dict = inspect_molecule(smi, allow_name_lookup=resolve_name)
+        except ValueError as exc:
+            if len(inputs) == 1:
+                raise _fail(str(exc)) from None
+            skipped.append({"smiles": smi, "reason": str(exc)})
+            _asset_logger.warning("Skipping %r: %s", smi, exc)
+            continue
+        if not info_dict["can_modify"]:
+            if len(inputs) == 1:
+                raise _fail(f"Cannot modify {smi!r}: {info_dict['reason']}")
+            skipped.append({"smiles": smi, "reason": info_dict["reason"]})
+            _asset_logger.warning("Skipping %r: %s", smi, info_dict["reason"])
+            continue
+        inspected.append(info_dict)
+
+    if not inspected:
+        raise _fail("No valid modifiable molecules in input.")
+
+    if leaving_frag is not None and atom_idx is not None:
+        try:
+            validate_leaving_fragment(inspected[0]["smiles"], leaving_frag, atom_idx)
         except ValueError as exc:
             raise _fail(str(exc)) from None
-        if not info_dict["can_modify"]:
-            raise _fail(f"Cannot modify {smi!r}: {info_dict['reason']}")
-        inspected.append(info_dict)
 
     if seed is not None:
         set_seed(seed)
@@ -292,6 +322,8 @@ def generate(
             payload["atom_idx"] = atom_idx
         if csv_path is not None:
             payload["output_csv"] = str(csv_path)
+        if skipped:
+            payload["skipped_inputs"] = skipped
         typer.echo(json.dumps(payload, indent=2))
 
 
@@ -473,6 +505,11 @@ def train(
 @app.command()
 def inspect(
     smiles: str = typer.Option(..., "--smiles", "-s", help="Input molecule SMILES."),
+    resolve_name: bool = typer.Option(
+        False,
+        "--resolve-name",
+        help="Allow public PubChem/ChEMBL lookup when the input is a drug name or ChEMBL ID.",
+    ),
     json_output: bool = typer.Option(
         False, "--json", help="Emit structured JSON to stdout."
     ),
@@ -481,7 +518,7 @@ def inspect(
     from .inspect import inspect_molecule
 
     try:
-        result = inspect_molecule(smiles)
+        result = inspect_molecule(smiles, allow_name_lookup=resolve_name)
     except ValueError as exc:
         raise _fail(str(exc)) from None
 
@@ -492,6 +529,8 @@ def inspect(
     props = result["properties"]
     if result.get("resolved_from"):
         typer.echo(f"resolved from    : {result['resolved_from']}")
+    if result["smiles"] != result["canonical_smiles"]:
+        typer.echo(f"input SMILES     : {result['smiles']}")
     typer.echo(f"canonical SMILES : {result['canonical_smiles']}")
     typer.echo(
         f"properties       : logP={props['logp']:.3f}  MW={props['mw']:.2f}  "
@@ -532,7 +571,10 @@ def mcp(
             'Install them with: pip install "deepbioisostere[mcp]"'
         ) from None
 
-    run_server(transport=transport, host=host, port=port)
+    try:
+        run_server(transport=transport, host=host, port=port)
+    except (ImportError, ValueError) as exc:
+        raise _fail(str(exc)) from None
 
 
 @app.command()

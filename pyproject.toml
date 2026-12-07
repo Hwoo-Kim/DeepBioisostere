@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "deepbioisostere"
-version = "1.0.1"
+version = "1.2.0"
 description = "Autonomous bioisosteric replacement for multi-property optimization in drug design"
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -58,9 +58,11 @@ mcp = [
     "mcp>=2.0",
 ]
 app = [
+    "fastapi>=0.115",
     "gradio>=5.20",
     "mcp>=2.0",
     "pillow>=10.0",
+    "uvicorn>=0.30",
 ]
 
 [project.urls]
@@ -107,6 +109,7 @@ packages = ["src/deepbioisostere"]
 include = [
     "src/deepbioisostere",
     "skills/deepbioisostere/SKILL.md",
+    "app.py",
     "README.md",
     "LICENSE",
     "pyproject.toml",

@@ -1,9 +1,12 @@
+import logging
 from typing import List, Tuple
 
 from rdkit import Chem, RDLogger
 from rdkit.Chem import BRICS
 from rdkit.Chem.rdchem import Mol
 from torch_geometric.data import Batch
+
+logger = logging.getLogger(__name__)
 
 RDLogger.DisableLog("rdApp.*")
 
@@ -138,7 +141,7 @@ def from_mol(mol: Mol, type: str, return_broken_mol=False, original_smiles=None)
     if type == "Mol":
         mol_to_parse = cut_brics_bonds(mol, brics_bonds)
         if mol_to_parse is None:
-            print(f"No BRICS bond in {Chem.MolToSmiles(mol)}")
+            logger.debug("No BRICS bond in %s", Chem.MolToSmiles(mol))
             return None, None
     else:
         mol_to_parse = mol

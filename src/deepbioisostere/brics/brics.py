@@ -642,23 +642,30 @@ class BRICSModule:
         num_atoms: int,
         max_num_change_atoms: int,
     ) -> Tuple[Tensor, Tensor]:
-        subgraph_list = list(frag_atom_indice.keys())
-        subgraph_list = [{subgraph} for subgraph in subgraph_list]
+        max_atoms = min(max_num_change_atoms, num_atoms // 2)
+        subgraph_list = []
+        seen = set()
+        for f_idx in frag_atom_indice:
+            if len(frag_atom_indice[f_idx]) <= max_atoms:
+                s = frozenset((f_idx,))
+                seen.add(s)
+                subgraph_list.append(s)
+
         for subgraph in subgraph_list:
             for edge in edge_index_f:
                 if subgraph.intersection(edge):
                     extened_subgraph = subgraph.union(edge)
-                    if not extened_subgraph in subgraph_list:
-                        subgraph_list.append(extened_subgraph)
+                    if extened_subgraph in seen:
+                        continue
+                    if (
+                        sum(len(frag_atom_indice[f_idx]) for f_idx in extened_subgraph)
+                        > max_atoms
+                    ):
+                        continue
+                    seen.add(extened_subgraph)
+                    subgraph_list.append(extened_subgraph)
 
-        allowed_subgraphs_list = []
-        for subgraph in subgraph_list:
-            subgraph_num_atoms = sum(len(frag_atom_indice[f_idx]) for f_idx in subgraph)
-            if subgraph_num_atoms > max_num_change_atoms:
-                continue
-            if subgraph_num_atoms > num_atoms - subgraph_num_atoms:
-                continue
-            allowed_subgraphs_list.append(sorted(subgraph))
+        allowed_subgraphs_list = [sorted(subgraph) for subgraph in subgraph_list]
 
         allowed_subgraph, allowed_subgraph_idx = [], []
         for subgraph_idx, subgraph in enumerate(allowed_subgraphs_list):

@@ -92,3 +92,10 @@ class TestLoading:
         path.write_bytes(pickle.dumps({"[16*]c1ccccc1": PairData()}))
         loaded = _load_frag_cache(path)
         assert isinstance(next(iter(loaded.values())), PairData)
+
+    def test_disallowed_pickle_classes_are_blocked(self):
+        """Restricted unpickler blocks arbitrary code execution gadgets."""
+        with pytest.raises(pickle.UnpicklingError, match="Disallowed class"):
+            _unpickler().find_class("os", "system")
+        with pytest.raises(pickle.UnpicklingError, match="Disallowed class"):
+            _unpickler().find_class("builtins", "eval")

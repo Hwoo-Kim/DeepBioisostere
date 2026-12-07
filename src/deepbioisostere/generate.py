@@ -997,6 +997,9 @@ class Generator:
     def merge_fragment(
         self, merge_plans: List[tuple], sampling_result_list: List[dict], batch_idx: int
     ) -> pd.DataFrame:
+        if not merge_plans:
+            return pd.DataFrame(columns=GEN_COLUMNS)
+
         # Select only self.num_sample_each_mol
         selected_merge_plans = []
         data_idx_list = torch.tensor(list(zip(*merge_plans))[0])
@@ -1057,12 +1060,10 @@ class Generator:
         # Group the dataframe by the 'INPUT-MOL-IDX' column and sort them by probability in descending order
         grouped_df = result_df.groupby("INPUT-MOL-IDX")
         sorted_groups = []
-        smallest = None
+        batch_offset = batch_idx * self.batch_size
         for data_idx, group in grouped_df:
-            if smallest is None:
-                smallest = data_idx
-            data_idx -= smallest  # Normalize data_idx to start from 0
-            each_sampling_result = sampling_result_list[data_idx]
+            local_idx = int(data_idx) - batch_offset
+            each_sampling_result = sampling_result_list[local_idx]
             subgraph_to_num_samples = each_sampling_result["num_sample"]
 
             sorted_group = group.sort_values(by="PREDICTED-PROB", ascending=False)

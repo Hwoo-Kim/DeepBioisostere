@@ -11,7 +11,7 @@ Use DeepBioisostere to propose bioisosteric analogs that shift one or more molec
 
 Every standalone CLI invocation loads the ~713 MB fragment library cache (~7 GB RAM) and embeds 140,096 fragments (~20–30 s on CPU). Prefer the warm MCP server (`deepbioisostere-mcp`) whenever iterating across multiple compounds or property targets. For proprietary or unpublished series, run the local MCP server with a local/zero-retention LLM (or the offline CLI) and set `DEEPBIOISOSTERE_OFFLINE=1` to block all PubChem/ChEMBL name lookups.
 
-**Session cold-start heads-up:** In local `stdio` mode, restarting the host client (Antigravity, Codex, Claude Desktop, Claude Code, Cursor) starts a fresh MCP subprocess, so the very first `suggest_bioisosteres` or `batch_optimize` call for an objective combination not yet listed in `list_supported_objectives().warm_generators_loaded` takes ~20–30 s on CPU (plus a one-time Hugging Face download if not yet cached). Briefly tell the user this before invoking a cold generation call, and note that follow-up calls in the same session reuse the warm cache (~0.1–1 s). To keep the cache warm across client restarts, run a persistent HTTP server (`deepbioisostere-mcp --transport streamable-http --port 8765`).
+**Session cold-start heads-up:** In local `stdio` mode, restarting the host client (Antigravity, Codex, Claude Desktop, Claude Code, Cursor) starts a fresh MCP subprocess, so the very first `suggest_bioisosteres` or `batch_optimize` call for an objective combination not yet listed in `list_supported_objectives().warm_generators_loaded` takes ~20–30 s on CPU (plus a one-time Hugging Face download if not yet cached). Briefly tell the user this before invoking a cold generation call, and note that follow-up calls in the same session reuse the warm cache (~0.1 s for site-pinned queries, ~5–10 s for autonomous full-library scoring on CPU). To keep the cache warm across client restarts, run a persistent HTTP server (`deepbioisostere-mcp --transport streamable-http --port 8765`).
 
 ## Supported property combinations (7 published checkpoints)
 
@@ -28,9 +28,9 @@ Do not request untrained pairs (`logp+qed`, `logp+sa`, `mw+sa`). When you need t
    - Check baseline `logp`, `mw`, `qed`, and `sa` so target deltas make chemical sense (lower `sa` is easier to synthesize; higher `qed` is more drug-like).
 2. **Choose autonomous vs. site-pinned replacement**:
    - **Autonomous mode** (default): omit `leaving_frag` and `atom_idx` when you want the model to decide which substructure best achieves the target shift (for example, removing a polar group to raise `logp` or a hydrophobic group to lower `logp`).
-   - **Site-pinned mode**: pass `leaving_frag` (`fragment_smiles`) and `atom_idx` (`anchor_atom_idx`) copied verbatim from `inspect_molecule` when a pharmacophore must stay fixed or a specific subpocket moiety is targeted (such as overcoming a resistance mutation in a defined subpocket).
+   - **Site-pinned mode**: pass `leaving_frag` (`fragment_smiles`) and `atom_idx` (`anchor_atom_idx`) copied verbatim from `inspect_molecule` (select only entries with `pinnable: true`) when a pharmacophore must stay fixed or a specific subpocket moiety is targeted (such as overcoming a resistance mutation in a defined subpocket).
 3. **Generate and rank analogs**:
-   - Via MCP: call `suggest_bioisosteres(smiles, targets, num_samples=20, top_k=10)` for interactive exploration, or `batch_optimize(...)` for libraries (writes full CSV to disk and returns compact summaries).
+   - Via MCP: call `suggest_bioisosteres(smiles, targets, num_samples=20, top_k=10)` for interactive exploration (pass `resolve_name=true` only when resolving a public drug name or ChEMBL ID), or `batch_optimize(...)` for libraries (pass an optional `.csv` path in local stdio mode to save full results; omit `output_csv` in HTTP mode to receive compact JSON summaries).
    - Via CLI:
      ```bash
      deepbioisostere generate \

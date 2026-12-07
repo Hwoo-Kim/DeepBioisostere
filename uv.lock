@@ -623,7 +623,7 @@ wheels = [
 
 [[package]]
 name = "deepbioisostere"
-version = "1.0.1"
+version = "1.2.0"
 source = { editable = "." }
 dependencies = [
     { name = "huggingface-hub" },
@@ -642,9 +642,11 @@ dependencies = [
 
 [package.optional-dependencies]
 app = [
+    { name = "fastapi" },
     { name = "gradio" },
     { name = "mcp" },
     { name = "pillow" },
+    { name = "uvicorn" },
 ]
 mcp = [
     { name = "mcp" },
@@ -658,6 +660,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "fastapi", marker = "extra == 'app'", specifier = ">=0.115" },
     { name = "gradio", marker = "extra == 'app'", specifier = ">=5.20" },
     { name = "huggingface-hub", specifier = ">=0.30" },
     { name = "mcp", marker = "extra == 'app'", specifier = ">=2.0" },
@@ -672,6 +675,7 @@ requires-dist = [
     { name = "torch-geometric", specifier = ">=2.6" },
     { name = "tqdm", specifier = ">=4.66" },
     { name = "typer", specifier = ">=0.12" },
+    { name = "uvicorn", marker = "extra == 'app'", specifier = ">=0.30" },
 ]
 provides-extras = ["mcp", "app"]
 

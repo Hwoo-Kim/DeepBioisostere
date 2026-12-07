@@ -22,7 +22,7 @@ import logging
 import os
 import time
 from pathlib import Path
-from typing import Iterable, Sequence
+from typing import Any, Iterable, Sequence
 
 __all__ = [
     "AssetError",
@@ -55,8 +55,9 @@ def _describe_size(path: Path) -> str:
         return "unknown size"
     return f"{size / 1e6:.1f} MB"
 
-# Overridable at runtime with $DEEPBIOISOSTERE_HF_REPO.
+# Overridable at runtime with $DEEPBIOISOSTERE_HF_REPO / $DEEPBIOISOSTERE_HF_REVISION.
 DEFAULT_HF_REPO_ID = "mseok/DeepBioisostere"
+DEFAULT_HF_REVISION = "fe1490a5be20456a3cc91761cebd472e296c42c0"
 
 FRAGMENT_LIBRARY_CSV = "fragment_library.csv"
 # Derived tensor caches. Absent from the Hub repo they are regenerated locally
@@ -93,6 +94,14 @@ class AssetError(RuntimeError):
 def hf_repo_id() -> str:
     """The Hub repo to fetch from, overridable per-run."""
     return os.environ.get("DEEPBIOISOSTERE_HF_REPO", DEFAULT_HF_REPO_ID)
+
+
+def hf_revision(repo_id: str | None = None) -> str | None:
+    """Pinned Hub revision for the default repo, or override via env var."""
+    if env := os.environ.get("DEEPBIOISOSTERE_HF_REVISION", "").strip():
+        return env
+    effective_repo = repo_id if repo_id is not None else hf_repo_id()
+    return DEFAULT_HF_REVISION if effective_repo == DEFAULT_HF_REPO_ID else None
 
 
 def default_cache_dir() -> Path:
@@ -153,6 +162,12 @@ def _check_availability(normalized: tuple[str, ...], ablation: bool) -> None:
 
 def _download(filename: str, local_dir: Path) -> Path:
     repo_id = hf_repo_id()
+    if os.environ.get("DEEPBIOISOSTERE_OFFLINE", "").lower() in ("1", "true", "yes"):
+        raise AssetError(
+            f"Offline mode (DEEPBIOISOSTERE_OFFLINE=1) prevents downloading {filename!r} "
+            f"from {repo_id!r}. Pre-fetch assets with `deepbioisostere download --all` "
+            "or point $DEEPBIOISOSTERE_ASSET_DIR at a local copy."
+        )
     try:
         from huggingface_hub import hf_hub_download
     except ImportError as exc:  # pragma: no cover - dependency is declared
@@ -163,6 +178,7 @@ def _download(filename: str, local_dir: Path) -> Path:
         ) from exc
 
     local_dir.mkdir(parents=True, exist_ok=True)
+    revision = hf_revision(repo_id)
     logger.info(
         "downloading %s from Hugging Face repo %s into %s", filename, repo_id,
         local_dir,
@@ -171,9 +187,14 @@ def _download(filename: str, local_dir: Path) -> Path:
     try:
         # local_dir gives real files rather than symlinks into the blob store,
         # which matters because the fragment library directory is written to.
-        path = hf_hub_download(
-            repo_id=repo_id, filename=filename, local_dir=str(local_dir)
-        )
+        kwargs: dict[str, Any] = {
+            "repo_id": repo_id,
+            "filename": filename,
+            "local_dir": str(local_dir),
+        }
+        if revision is not None:
+            kwargs["revision"] = revision
+        path = hf_hub_download(**kwargs)
     except Exception as exc:
         raise AssetError(
             f"Failed to download {filename!r} from Hugging Face repo "

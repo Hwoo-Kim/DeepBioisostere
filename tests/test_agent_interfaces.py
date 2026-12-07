@@ -48,7 +48,7 @@ class TestInspectMolecule:
         with pytest.raises(ValueError, match="Invalid SMILES"):
             inspect_molecule("not_a_valid_smiles")
 
-    def test_name_resolution_uses_external_lookup_only_for_non_smiles(self, monkeypatch):
+    def test_name_resolution_is_opt_in_and_local_by_default(self, monkeypatch):
         import deepbioisostere.inspect as inspect_mod
 
         called: list[str] = []
@@ -62,14 +62,19 @@ class TestInspectMolecule:
         monkeypatch.setattr(inspect_mod, "_lookup_external_name", _fake_lookup)
         monkeypatch.delenv("DEEPBIOISOSTERE_OFFLINE", raising=False)
 
-        # Valid SMILES must never hit external lookup.
+        # Valid SMILES never hits external lookup.
         smi, src = inspect_mod.resolve_molecule_input(SAMPLE_SMILES)
         assert smi == SAMPLE_SMILES
         assert src is None
         assert called == []
 
-        # Non-SMILES drug name resolves cleanly.
-        info = inspect_molecule("fake_drug")
+        # Default (allow_name_lookup=False) rejects non-SMILES locally with zero outbound lookup.
+        with pytest.raises(ValueError, match="Invalid SMILES"):
+            inspect_molecule("fake_drug")
+        assert called == []
+
+        # Explicit opt-in resolves public drug names cleanly.
+        info = inspect_molecule("fake_drug", allow_name_lookup=True)
         assert called == ["fake_drug"]
         assert info["resolved_from"] == "PubChem (fake_drug)"
         assert info["canonical_smiles"] == SAMPLE_SMILES
@@ -86,16 +91,36 @@ class TestInspectMolecule:
         monkeypatch.setattr(inspect_mod, "_lookup_external_name", _fake_lookup)
         monkeypatch.delenv("DEEPBIOISOSTERE_OFFLINE", raising=False)
 
+        # In default local-only mode, NO malformed SMILES (including aliphatic/spaced typos) leaves locally.
         for typo_smiles in (
-            "Cc1ccc2cnc(N(C)CCc3ccccn3)nc2c",  # unclosed ring
-            "CC(=O)Oc1ccccc1C(=O",  # broken carbonyl
-            "[*]c1ccccn",  # broken fragment
-            "C[C@H](O",  # broken stereocenter
-            "CN(C)C#",  # dangling triple bond
+            "C1CCCCC",
+            "CC(C",
+            "CC(C)CC(N",
+            "[13C]1CCCCC",
+            "CC1CCCCC.[Na]",
+            "Cc1ccc2cnc(N(C)CCc3ccccn3) nc2c1",
+            "CC(=O)Oc1ccccc1 C(=O)O",  # stray space must not silently truncate SMILES
+            "Cc1ccc2cnc(N(C)CCc3ccccn3)nc2c",
+            "CC(=O)Oc1ccccc1C(=O",
+            "[*]c1ccccn",
+            "C[C@H](O",
+            "CN(C)C#",
         ):
             with pytest.raises(ValueError, match="Invalid SMILES"):
                 inspect_mod.resolve_molecule_input(typo_smiles)
         assert called == [], f"Malformed SMILES leaked to external lookup: {called}"
+
+        # Even with opt-in allow_name_lookup=True, obvious SMILES tokens stay local.
+        for token_smiles in (
+            "Cc1ccc2cnc(N(C)CCc3ccccn3)nc2c",
+            "CC(=O)Oc1ccccc1C(=O",
+            "[*]c1ccccn",
+            "C[C@H](O",
+            "CN(C)C#",
+        ):
+            with pytest.raises(ValueError, match="Invalid SMILES"):
+                inspect_mod.resolve_molecule_input(token_smiles, allow_name_lookup=True)
+        assert called == []
 
         # Embedded control characters and oversized queries are rejected locally.
         for bad_ctrl in ("aspirin\x00", "aspirin\ninjection"):
@@ -105,9 +130,47 @@ class TestInspectMolecule:
             inspect_mod.resolve_molecule_input("a" * 2001)
         assert called == []
 
-        # Non-HTTPS URLs are rejected inside _fetch_json.
+        # Non-HTTPS URLs, disallowed hosts, and redirects are rejected.
         with pytest.raises(ValueError, match="https://"):
             inspect_mod._fetch_json("http://example.com/test.json")
+        with pytest.raises(ValueError, match="Disallowed lookup host"):
+            inspect_mod._fetch_json("https://example.com/test.json")
+        assert (
+            inspect_mod._NoRedirectHandler().redirect_request(
+                None, None, 302, "Found", {}, "http://127.0.0.1/"
+            )
+            is None
+        )
+
+    def test_heavy_atom_cap_pinnable_flag_and_upfront_pin_validation(self):
+        from deepbioisostere.inspect import MAX_HEAVY_ATOMS, validate_leaving_fragment
+
+        # Huge alkane exceeds MAX_HEAVY_ATOMS and is rejected upfront.
+        with pytest.raises(ValueError, match="heavy atoms"):
+            inspect_molecule("C" * (MAX_HEAVY_ATOMS + 5))
+
+        info = inspect_molecule(SAMPLE_SMILES)
+        assert all(isinstance(f["pinnable"], bool) for f in info["fragments"])
+        pinnable = [f for f in info["fragments"] if f["pinnable"]]
+        assert pinnable
+
+        # Valid pin passes; bad anchor or bad SMILES fails cleanly before model load.
+        validate_leaving_fragment(
+            SAMPLE_SMILES, pinnable[0]["fragment_smiles"], pinnable[0]["anchor_atom_idx"]
+        )
+        with pytest.raises(ValueError, match="does not match"):
+            validate_leaving_fragment(SAMPLE_SMILES, "[*]c1ccccn1", 0)
+        with pytest.raises(ValueError, match="Invalid leaving_frag"):
+            validate_leaving_fragment(SAMPLE_SMILES, "not_a_smiles###", 0)
+
+        # Size-pruned BRICS subgraph enumeration handles highly branched molecules fast.
+        branched = (
+            "COc1cc(OC)c(C(=O)Nc2cc(OC)c(C(=O)Nc3cc(OC)c(C(=O)"
+            "Nc4cc(OC)c(OC)c(OC)c4)c(OC)c3)c(OC)c2)c(OC)c1"
+        )
+        branched_info = inspect_molecule(branched)
+        assert branched_info["can_modify"] is True
+        assert branched_info["num_replaceable_fragments"] > 0
 
     def test_no_brics_bond_reports_not_modifiable(self):
         info = inspect_molecule("c1ccccc1")  # benzene has no BRICS bonds
@@ -179,6 +242,35 @@ class TestCliAgentCommands:
         assert payload["can_modify"] is True
         assert payload["num_replaceable_fragments"] > 0
 
+    def test_inspect_json_unmodifiable_emits_pure_json(self):
+        res = self.runner.invoke(app, ["inspect", "-s", "c1ccccc1", "--json"])
+        assert res.exit_code == 0, res.output
+        payload = json.loads(res.stdout)
+        assert payload["can_modify"] is False
+
+    def test_generate_rejects_bad_leaving_frag_upfront(self):
+        res = self.runner.invoke(
+            app,
+            [
+                "generate",
+                "-s",
+                SAMPLE_SMILES,
+                "-t",
+                "logp=-1",
+                "--leaving-frag",
+                "[*]c1ccccn1",
+                "--atom-idx",
+                "0",
+            ],
+        )
+        assert res.exit_code == 1
+        assert "does not match" in res.output
+
+    def test_mcp_invalid_transport_exits_cleanly(self):
+        res = self.runner.invoke(app, ["mcp", "--transport", "bogus"])
+        assert res.exit_code == 1
+        assert "Unsupported transport" in res.output
+
     def test_inspect_invalid_smiles_exits_nonzero(self):
         res = self.runner.invoke(app, ["inspect", "-s", "invalid###"])
         assert res.exit_code == 1
@@ -248,7 +340,7 @@ class TestMcpServer:
         assert "20-30s" in (by_name["suggest_bioisosteres"].description or "")
         assert "20-30s" in (by_name["batch_optimize"].description or "")
 
-    def test_mcp_security_guards_and_bounds(self, tmp_path):
+    def test_mcp_security_guards_and_bounds(self, tmp_path, monkeypatch):
         mcp_mod = pytest.importorskip("deepbioisostere.mcp_server")
 
         # HTTP mode omits host filesystem paths from list_supported_objectives.
@@ -260,10 +352,13 @@ class TestMcpServer:
             expose_local_paths=True
         )
 
-        # HTTP mode blocks arbitrary server-side CSV writes unless output_dir is set.
+        # allow_file_output=False blocks output_csv even if DEEPBIOISOSTERE_MCP_OUTPUT_DIR is set.
+        sandbox = tmp_path / "out"
+        sandbox.mkdir()
+        monkeypatch.setenv("DEEPBIOISOSTERE_MCP_OUTPUT_DIR", str(sandbox))
         with pytest.raises(ValueError, match="disabled in HTTP mode"):
             mcp_mod._resolve_output_csv(
-                "/tmp/evil.csv", allow_file_output=False, output_dir=None
+                "results.csv", allow_file_output=False, output_dir=sandbox
             )
         assert (
             mcp_mod._resolve_output_csv(
@@ -272,13 +367,29 @@ class TestMcpServer:
             is None
         )
 
-        # Sandbox output_dir rejects path traversal and non-.csv extensions.
-        sandbox = tmp_path / "out"
-        sandbox.mkdir()
+        # Non-.csv files and directories are rejected in ALL modes (including stdio).
+        with pytest.raises(ValueError, match=r"\.csv"):
+            mcp_mod._resolve_output_csv(
+                str(tmp_path / ".bashrc"), allow_file_output=True, output_dir=None
+            )
+        dir_csv = tmp_path / "dir.csv"
+        dir_csv.mkdir()
+        with pytest.raises(ValueError, match="directory"):
+            mcp_mod._resolve_output_csv(
+                str(dir_csv), allow_file_output=True, output_dir=None
+            )
+
+        # Sandbox output_dir rejects path traversal, non-.csv, and existing file overwrite.
         ok_path = mcp_mod._resolve_output_csv(
             "run1/results.csv", allow_file_output=True, output_dir=sandbox
         )
         assert ok_path == (sandbox / "run1" / "results.csv").resolve()
+        existing = sandbox / "taken.csv"
+        existing.write_text("a,b\n1,2\n")
+        with pytest.raises(ValueError, match="already exists"):
+            mcp_mod._resolve_output_csv(
+                "taken.csv", allow_file_output=True, output_dir=sandbox
+            )
 
         with pytest.raises(ValueError, match="configured output directory"):
             mcp_mod._resolve_output_csv(
@@ -295,10 +406,14 @@ class TestMcpServer:
                 "script.py", allow_file_output=True, output_dir=sandbox
             )
 
-        # Numeric, batch-size, device, and fragment-type bounds.
+        # Numeric, seed, batch-size, total-work, device, and fragment-type bounds.
         with pytest.raises(ValueError, match="finite"):
             mcp_mod.suggest_bioisosteres_impl(
                 SAMPLE_SMILES, targets={"logp": float("nan")}
+            )
+        with pytest.raises(ValueError, match="seed must be between"):
+            mcp_mod.suggest_bioisosteres_impl(
+                SAMPLE_SMILES, targets={"logp": -1.0}, seed=-1
             )
         with pytest.raises(ValueError, match="between 1 and"):
             mcp_mod.suggest_bioisosteres_impl(
@@ -325,9 +440,32 @@ class TestMcpServer:
                 [SAMPLE_SMILES] * (mcp_mod.MAX_BATCH_SIZE + 1),
                 targets={"logp": -1.0},
             )
+        with pytest.raises(ValueError, match="Total batch work"):
+            mcp_mod.batch_optimize_impl(
+                [SAMPLE_SMILES] * 50,
+                targets={"logp": -1.0},
+                num_samples=100,
+            )
+
+        # Transport security honors explicit allowed hosts/origins env vars.
+        monkeypatch.setenv("DEEPBIOISOSTERE_MCP_ALLOWED_HOSTS", "demo.example.com")
+        monkeypatch.setenv("DEEPBIOISOSTERE_MCP_ALLOWED_ORIGINS", "https://demo.example.com")
+        ts = mcp_mod.build_transport_security("0.0.0.0")
+        assert ts is not None
+        assert ts.enable_dns_rebinding_protection is True
+        assert ts.allowed_hosts == ["demo.example.com"]
+        assert ts.allowed_origins == ["https://demo.example.com"]
+
+        # Generator.merge_fragment handles empty merge_plans without IndexError.
+        from deepbioisostere.generate import GEN_COLUMNS, Generator
+
+        dummy_gen = object.__new__(Generator)
+        empty_df = dummy_gen.merge_fragment([], [], 0)
+        assert list(empty_df.columns) == GEN_COLUMNS
+        assert empty_df.empty
 
     def test_mcp_stdio_roundtrip(self):
-        """Spawn the real deepbioisostere-mcp subprocess and call tools over stdio JSON-RPC."""
+        """Spawn the real deepbioisostere-mcp subprocess and verify tools + ToolError feedback."""
         import asyncio
         import sys
 
@@ -335,42 +473,65 @@ class TestMcpServer:
         from mcp.client.stdio import stdio_client
 
         async def _run():
+            import os
+
             params = mcp_client.StdioServerParameters(
                 command=sys.executable,
                 args=["-m", "deepbioisostere.mcp_server"],
             )
-            async with stdio_client(params) as (read_stream, write_stream):
-                async with mcp_client.ClientSession(read_stream, write_stream) as session:
-                    await session.initialize()
-                    tools_res = await session.list_tools()
-                    names = sorted(t.name for t in tools_res.tools)
-                    assert names == [
-                        "batch_optimize",
-                        "inspect_molecule",
-                        "list_supported_objectives",
-                        "suggest_bioisosteres",
-                    ]
+            with open(os.devnull, "w", encoding="utf-8") as devnull:
+                async with stdio_client(params, errlog=devnull) as (
+                    read_stream,
+                    write_stream,
+                ):
+                    async with mcp_client.ClientSession(
+                        read_stream, write_stream
+                    ) as session:
+                        await session.initialize()
+                        tools_res = await session.list_tools()
+                        names = sorted(t.name for t in tools_res.tools)
+                        assert names == [
+                            "batch_optimize",
+                            "inspect_molecule",
+                            "list_supported_objectives",
+                            "suggest_bioisosteres",
+                        ]
 
-                    obj_res = await session.call_tool("list_supported_objectives", {})
-                    obj_data = json.loads(obj_res.content[0].text)
-                    assert len(obj_data["supported_combinations"]) == 7
+                        obj_res = await session.call_tool(
+                            "list_supported_objectives", {}
+                        )
+                        obj_data = json.loads(obj_res.content[0].text)
+                        assert len(obj_data["supported_combinations"]) == 7
 
-                    insp_res = await session.call_tool(
-                        "inspect_molecule", {"smiles": SAMPLE_SMILES}
-                    )
-                    insp_data = json.loads(insp_res.content[0].text)
-                    assert insp_data["can_modify"] is True
-                    assert insp_data["num_replaceable_fragments"] > 0
+                        insp_res = await session.call_tool(
+                            "inspect_molecule", {"smiles": SAMPLE_SMILES}
+                        )
+                        insp_data = json.loads(insp_res.content[0].text)
+                        assert insp_data["can_modify"] is True
+                        assert insp_data["num_replaceable_fragments"] > 0
+
+                        # Verify ToolError preserves actionable validation details over MCP 2.x.
+                        err_res = await session.call_tool(
+                            "suggest_bioisosteres",
+                            {
+                                "smiles": SAMPLE_SMILES,
+                                "targets": {"logp": -1.0, "qed": 0.1},
+                            },
+                        )
+                        assert err_res.is_error is True
+                        assert "No published checkpoint" in err_res.content[0].text
 
         asyncio.run(_run())
 
 
 class TestGradioApp:
-    def test_optional_none_inputs_do_not_crash_with_attribute_error(self, monkeypatch):
-        """Regression test: Gradio 6 sends None for untouched empty Textboxes."""
-        pytest.importorskip("gradio")
+    def test_optional_none_inputs_and_mcp_http_route(self, monkeypatch):
+        """Verify Gradio UI handling, input-order highlighting, and slashless POST /mcp."""
+        gr = pytest.importorskip("gradio")
         import sys
         from pathlib import Path
+
+        from starlette.testclient import TestClient
 
         repo_root = str(Path(__file__).resolve().parents[1])
         if repo_root not in sys.path:
@@ -384,7 +545,7 @@ class TestGradioApp:
             return {
                 "input": {
                     "smiles": kwargs["smiles"],
-                    "canonical_smiles": kwargs["smiles"],
+                    "canonical_smiles": SAMPLE_SMILES,
                     "properties": {"logp": 3.0, "mw": 278.0, "qed": 0.7, "sa": 2.3},
                 },
                 "targets": kwargs["targets"],
@@ -393,7 +554,7 @@ class TestGradioApp:
                 "candidates": [
                     {
                         "input_smiles": kwargs["smiles"],
-                        "smiles": kwargs["smiles"],
+                        "smiles": SAMPLE_SMILES,
                         "leaving_fragment": "[14*]c1ccccn1",
                         "inserting_fragment": "[14*]c1cccnc1",
                         "probability": 0.5,
@@ -415,6 +576,17 @@ class TestGradioApp:
         assert captured["leaving_frag"] is None
         assert captured["atom_idx"] is None
         assert captured["seed"] is None
+        assert captured["resolve_name"] is False
+
+        # Malformed Gradio inputs raise gr.Error instead of TypeError/IndexError.
+        with pytest.raises(gr.Error):
+            gradio_app.run_bioisosteric_replacement(
+                SAMPLE_SMILES, "+", -1.0, 0.0, 20, 9
+            )
+        with pytest.raises(gr.Error):
+            gradio_app.run_bioisosteric_replacement(
+                SAMPLE_SMILES, "logp + mw", -1.0, 0.0, None, 9
+            )
 
         # Verify changed-fragment highlighting locates real atoms/bonds on the analog.
         from rdkit import Chem
@@ -424,5 +596,43 @@ class TestGradioApp:
         assert len(atoms) == 6
         assert len(bonds) == 6
 
-        fastapi_app = gradio_app.build_app()
-        assert fastapi_app is not None
+        # Verify POST /mcp (slashless), POST /mcp/, DNS rebinding, and Bearer auth.
+        monkeypatch.setenv("DEEPBIOISOSTERE_MCP_API_KEY", "test-secret-token")
+        fastapi_app = gradio_app.build_app(host="127.0.0.1")
+        init_payload = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": {"name": "pytest", "version": "1.0"},
+            },
+        }
+        headers = {
+            "Accept": "application/json, text/event-stream",
+            "Content-Type": "application/json",
+        }
+        with TestClient(fastapi_app, base_url="http://127.0.0.1:7860") as client:
+            # Missing bearer token -> 401
+            unauth = client.post("/mcp", json=init_payload, headers=headers)
+            assert unauth.status_code == 401
+
+            # Valid bearer token -> 200 on both /mcp and /mcp/
+            auth_headers = {**headers, "Authorization": "Bearer test-secret-token"}
+            ok = client.post("/mcp", json=init_payload, headers=auth_headers)
+            assert ok.status_code == 200, ok.text
+            ok_slash = client.post("/mcp/", json=init_payload, headers=auth_headers)
+            assert ok_slash.status_code == 200, ok_slash.text
+
+            # Forged Host header -> 421 DNS rebinding protection
+            bad_host = client.post(
+                "/mcp",
+                json=init_payload,
+                headers={**auth_headers, "Host": "evil.example.com:7860"},
+            )
+            assert bad_host.status_code == 421
+
+            # Gradio root UI still serves 200
+            ui = client.get("/")
+            assert ui.status_code == 200

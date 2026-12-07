@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
-import functools
 import json
 import os
 import re
+from collections import OrderedDict
 from typing import Any
 from urllib.error import URLError
 from urllib.parse import quote
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 import pandas as pd
 import torch
@@ -21,11 +21,13 @@ from .dataset import InferenceDataset
 from .property import calc_logP, calc_Mw, calc_QED, calc_SAscore
 
 __all__ = [
+    "MAX_HEAVY_ATOMS",
     "compute_properties",
     "enrich_with_deltas",
     "format_generation_records",
     "inspect_molecule",
     "resolve_molecule_input",
+    "validate_leaving_fragment",
 ]
 
 _CHEMBL_ID_RE = re.compile(r"^CHEMBL\d+$", re.IGNORECASE)
@@ -33,11 +35,24 @@ _NAME_RESOLVE_TIMEOUT_S = 8.0
 _MAX_QUERY_LEN = 2000
 _MAX_NAME_QUERY_LEN = 200
 _MAX_RESPONSE_BYTES = 2 * 1024 * 1024
-# Tokens that indicate a malformed SMILES rather than a drug/IUPAC name, so typos
-# in proprietary SMILES never leak to public name-resolution APIs.
+_NAME_CACHE_SIZE = 256
+MAX_HEAVY_ATOMS = 150
+_ALLOWED_LOOKUP_HOSTS = frozenset({"www.ebi.ac.uk", "pubchem.ncbi.nlm.nih.gov"})
+# Tokens that indicate a malformed SMILES rather than a drug/IUPAC name.
 _SMILES_HINT_RE = re.compile(
     r"[=#@\\/*%]|\[[^\]]*[+\-@H*][^\]]*\]|[cnos][1-9]"
 )
+_NAME_CACHE: OrderedDict[str, tuple[str, str]] = OrderedDict()
+
+
+class _NoRedirectHandler(HTTPRedirectHandler):
+    """Refuse HTTP redirects so public name lookups cannot downgrade or redirect."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_NO_REDIRECT_OPENER = build_opener(_NoRedirectHandler())
 
 
 def _looks_like_smiles(query: str) -> bool:
@@ -50,9 +65,14 @@ def _looks_like_smiles(query: str) -> bool:
 def _fetch_json(url: str) -> dict[str, Any] | None:
     if not url.startswith("https://"):
         raise ValueError(f"Only https:// URLs are permitted, got {url!r}.")
-    req = Request(url, headers={"User-Agent": "deepbioisostere/1.0"})
+    host = url.split("/", 3)[2].lower()
+    if host not in _ALLOWED_LOOKUP_HOSTS:
+        raise ValueError(f"Disallowed lookup host {host!r}.")
+    from . import __version__
+
+    req = Request(url, headers={"User-Agent": f"deepbioisostere/{__version__}"})
     try:
-        with urlopen(req, timeout=_NAME_RESOLVE_TIMEOUT_S) as resp:
+        with _NO_REDIRECT_OPENER.open(req, timeout=_NAME_RESOLVE_TIMEOUT_S) as resp:
             if resp.status != 200:
                 return None
             raw = resp.read(_MAX_RESPONSE_BYTES + 1)
@@ -63,9 +83,15 @@ def _fetch_json(url: str) -> dict[str, Any] | None:
         return None
 
 
-@functools.lru_cache(maxsize=256)
 def _lookup_external_name(query: str) -> tuple[str, str] | None:
     """Resolve a ChEMBL ID or drug/IUPAC name to (smiles, source_label) via public APIs."""
+    if query in (".", ".."):
+        return None
+    if query in _NAME_CACHE:
+        _NAME_CACHE.move_to_end(query)
+        return _NAME_CACHE[query]
+
+    result: tuple[str, str] | None = None
     if _CHEMBL_ID_RE.match(query):
         chembl_id = query.upper()
         data = _fetch_json(
@@ -74,39 +100,42 @@ def _lookup_external_name(query: str) -> tuple[str, str] | None:
         if data:
             smi = (data.get("molecule_structures") or {}).get("canonical_smiles")
             if smi:
-                return smi, f"ChEMBL ({chembl_id})"
-        return None
+                result = (smi, f"ChEMBL ({chembl_id})")
+    else:
+        data = _fetch_json(
+            "https://pubchem.ncbi.nlm.nih.gov/rest/pug/compound/name/"
+            f"{quote(query, safe='')}/property/"
+            "IsomericSMILES,CanonicalSMILES,ConnectivitySMILES/JSON"
+        )
+        if data:
+            props_list = (data.get("PropertyTable") or {}).get("Properties") or []
+            if props_list:
+                props = props_list[0]
+                smi = (
+                    props.get("SMILES")
+                    or props.get("IsomericSMILES")
+                    or props.get("CanonicalSMILES")
+                    or props.get("ConnectivitySMILES")
+                )
+                if smi:
+                    result = (smi, f"PubChem ({query})")
 
-    data = _fetch_json(
-        "https://pubchem.ncbi.nlm.nih.gov/rest/pug/compound/name/"
-        f"{quote(query, safe='')}/property/"
-        "IsomericSMILES,CanonicalSMILES,ConnectivitySMILES/JSON"
-    )
-    if not data:
-        return None
-    props_list = (data.get("PropertyTable") or {}).get("Properties") or []
-    if not props_list:
-        return None
-    props = props_list[0]
-    smi = (
-        props.get("SMILES")
-        or props.get("IsomericSMILES")
-        or props.get("CanonicalSMILES")
-        or props.get("ConnectivitySMILES")
-    )
-    if not smi:
-        return None
-    return smi, f"PubChem ({query})"
+    # Cache only successful resolutions so transient network failures recover cleanly.
+    if result is not None:
+        while len(_NAME_CACHE) >= _NAME_CACHE_SIZE:
+            _NAME_CACHE.popitem(last=False)
+        _NAME_CACHE[query] = result
+    return result
 
 
 def resolve_molecule_input(
-    query: str, *, allow_name_lookup: bool = True
+    query: str, *, allow_name_lookup: bool = False
 ) -> tuple[str, str | None]:
-    """Resolve a SMILES string, ChEMBL ID, or drug/IUPAC name into ``(smiles, source)``.
+    """Resolve a SMILES string (or opt-in ChEMBL ID / drug name) into ``(smiles, source)``.
 
-    Always tries RDKit SMILES parsing locally first so valid (including proprietary)
-    SMILES never leave the local machine. Public ChEMBL/PubChem lookup only runs
-    when ``query`` is not a valid SMILES and offline mode is not enabled.
+    Local-only by default: valid SMILES are parsed locally and invalid SMILES raise
+    ``ValueError`` without touching any network. Public ChEMBL/PubChem lookup only runs
+    when ``allow_name_lookup=True`` and ``DEEPBIOISOSTERE_OFFLINE`` is not enabled.
     """
     cleaned = query.strip()
     if not cleaned:
@@ -114,8 +143,9 @@ def resolve_molecule_input(
     if len(cleaned) > _MAX_QUERY_LEN or any(ord(ch) < 32 for ch in cleaned):
         raise ValueError("Invalid molecule input (too long or contains control characters).")
 
-    # Fast local SMILES parse first (no network call for valid SMILES).
-    if Chem.MolFromSmiles(cleaned) is not None:
+    # Fast local SMILES parse first (reject internal whitespace so RDKit never
+    # silently truncates a SMILES at a stray space).
+    if not any(ch.isspace() for ch in cleaned) and Chem.MolFromSmiles(cleaned) is not None:
         return cleaned, None
 
     offline = os.environ.get("DEEPBIOISOSTERE_OFFLINE", "").lower() in (
@@ -132,12 +162,15 @@ def resolve_molecule_input(
         resolved = _lookup_external_name(cleaned)
         if resolved is not None:
             smi, source = resolved
-            if Chem.MolFromSmiles(smi) is not None:
+            if not any(ch.isspace() for ch in smi) and Chem.MolFromSmiles(smi) is not None:
                 return smi, source
 
-    raise ValueError(
-        f"Invalid SMILES or unresolved molecule name: {query!r}"
-    )
+    if not allow_name_lookup:
+        raise ValueError(
+            f"Invalid SMILES: {query!r}. "
+            "If this is a drug name or ChEMBL ID, explicitly enable name resolution."
+        )
+    raise ValueError(f"Invalid SMILES or unresolved molecule name: {query!r}")
 
 
 def _strip_dummy_isotopes(frag_smi: str) -> tuple[str, int]:
@@ -202,13 +235,13 @@ def compute_properties(mol: Chem.Mol) -> dict[str, float]:
 
 
 def inspect_molecule(
-    smiles: str, *, allow_name_lookup: bool = True
+    smiles: str, *, allow_name_lookup: bool = False
 ) -> dict[str, Any]:
-    """Validate a SMILES or resolve a drug name / ChEMBL ID, compute properties, and list BRICS sites.
+    """Validate a SMILES (or opt-in drug name / ChEMBL ID), compute properties, and list BRICS sites.
 
     The returned ``fragments`` match the exact allowed leaving subgraphs used by
     ``Generator.generate`` and ``Generator.generate_with_leaving_frag``: passing
-    any item's ``fragment_smiles`` and ``anchor_atom_idx`` pins that exact site.
+    any pinnable item's ``fragment_smiles`` and ``anchor_atom_idx`` pins that exact site.
     """
     resolved_smiles, resolved_from = resolve_molecule_input(
         smiles, allow_name_lookup=allow_name_lookup
@@ -216,6 +249,11 @@ def inspect_molecule(
     mol = Chem.MolFromSmiles(resolved_smiles)
     if mol is None:
         raise ValueError(f"Invalid SMILES: {smiles!r}")
+    if mol.GetNumHeavyAtoms() > MAX_HEAVY_ATOMS:
+        raise ValueError(
+            f"Molecule has {mol.GetNumHeavyAtoms()} heavy atoms, exceeding the "
+            f"{MAX_HEAVY_ATOMS}-heavy-atom limit."
+        )
 
     canonical = Chem.MolToSmiles(mol)
     props = {k: round(v, 4) for k, v in compute_properties(mol).items()}
@@ -263,6 +301,7 @@ def inspect_molecule(
                 "fragment_smiles": clean_smi,
                 "brics_smiles": brics_smi,
                 "anchor_atom_idx": anchor_atom_idx,
+                "pinnable": anchor_atom_idx is not None,
                 "atom_indices": atoms_in_subgraph,
                 "num_heavy_atoms": len(atoms_in_subgraph),
                 "num_attachments": num_attachments,
@@ -288,6 +327,32 @@ def inspect_molecule(
         "num_replaceable_fragments": len(fragments),
         "fragments": fragments,
     }
+
+
+def validate_leaving_fragment(
+    smiles: str, leaving_frag: str, atom_idx: int
+) -> None:
+    """Validate that ``(leaving_frag, atom_idx)`` pins an allowed BRICS subgraph.
+
+    Raises ``ValueError`` upfront before loading any checkpoint or fragment library.
+    """
+    if not leaving_frag or not leaving_frag.strip():
+        raise ValueError("leaving_frag must not be empty.")
+    if atom_idx < 0:
+        raise ValueError(f"atom_idx must be >= 0, got {atom_idx}.")
+    frag_mol = Chem.MolFromSmiles(leaving_frag.strip())
+    if frag_mol is None:
+        raise ValueError(f"Invalid leaving_frag SMILES: {leaving_frag!r}.")
+
+    ds = InferenceDataset(smiles_list=[smiles], conditioner=None, prop_dict_list=None)
+    ds.set_leaving_frag_inform([leaving_frag.strip()], [int(atom_idx)])
+    item = ds[0]
+    if item is None or item["data"].num_allowed_subgraph != 1:
+        raise ValueError(
+            f"leaving_frag={leaving_frag!r} with atom_idx={atom_idx} does not match "
+            "a valid replaceable BRICS fragment on this molecule. Call inspect_molecule "
+            "first and copy a fragment_smiles and anchor_atom_idx with pinnable=true."
+        )
 
 
 def enrich_with_deltas(df: pd.DataFrame) -> pd.DataFrame:

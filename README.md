@@ -244,17 +244,20 @@ DeepBioisostere ships three agent-ready interfaces so both local and remote AI
 agents can run bioisosteric optimization without reloading the 140,096-fragment
 library on every step.
 
-### 1. Local MCP server (recommended for proprietary compounds)
+### 1. Local MCP server (Claude, Codex & Antigravity)
 
 Install the optional MCP dependency and start the warm server (keeps loaded
-checkpoints and fragment embeddings in memory across tool calls):
+checkpoints and the 140,096-fragment library in memory across tool calls; the
+server itself makes zero outbound network calls for valid SMILES — pair with a
+local or enterprise zero-retention LLM, or use the offline CLI / web UI, for
+proprietary series):
 
 ```bash
 pip install "deepbioisostere[mcp]"
 deepbioisostere-mcp
 ```
 
-Or configure Claude Desktop, Cursor, Codex, or Antigravity via `uvx`:
+**Claude Desktop / Claude Code / Antigravity** (`mcpServers` JSON):
 
 ```json
 {
@@ -267,25 +270,39 @@ Or configure Claude Desktop, Cursor, Codex, or Antigravity via `uvx`:
 }
 ```
 
+**Codex CLI** (`~/.codex/config.toml` or one-off `-c` override):
+
+```toml
+[mcp_servers.deepbioisostere]
+command = "uvx"
+args = ["--from", "deepbioisostere[mcp]", "deepbioisostere-mcp"]
+tool_timeout_sec = 180
+```
+
 Exposed MCP tools:
 
 - `list_supported_objectives` — returns the 7 published property combinations and cache state
-- `inspect_molecule` — computes baseline `logP`, `MW`, `QED`, `SA` and lists replaceable BRICS fragments with `anchor_atom_idx`
+- `inspect_molecule` — validates a SMILES (or resolves a drug name / ChEMBL ID), computes baseline `logP`, `MW`, `QED`, `SA`, and lists replaceable BRICS fragments with `anchor_atom_idx`
 - `suggest_bioisosteres` — runs autonomous or site-pinned replacement and returns compact top-k JSON with property deltas (`deltas.*`)
 - `batch_optimize` — writes full enriched results to CSV and returns per-molecule top-k summaries
 
-For remote deployments over Streamable HTTP:
+For persistent or remote deployments over Streamable HTTP (keeps the warm cache
+alive across client restarts):
 
 ```bash
-deepbioisostere-mcp --transport streamable-http --host 0.0.0.0 --port 8000
+deepbioisostere-mcp --transport streamable-http --host 127.0.0.1 --port 8765
 ```
 
-### 2. Agent Skill (`SKILL.md`)
+### 2. Open-source Agent Skill (`SKILL.md`)
 
-An open Agent Skill lives at [`skills/deepbioisostere/SKILL.md`](skills/deepbioisostere/SKILL.md).
-Drop it into your agent's skills directory (Claude Code, Codex, Antigravity,
-Cursor) so the agent knows the 7 supported property checkpoints, when to pin a
-leaving fragment, and how to interpret property deltas.
+An open-source Agent Skill lives at [`skills/deepbioisostere/SKILL.md`](skills/deepbioisostere/SKILL.md)
+and follows the shared `SKILL.md` format supported by **Antigravity**, **Codex**,
+and **Claude Code**. Copy or symlink `skills/deepbioisostere` into your agent's
+skills folder:
+
+- **Antigravity**: `~/.gemini/antigravity/skills/deepbioisostere` (or project `.agents/skills/deepbioisostere`)
+- **Codex**: `~/.agents/skills/deepbioisostere` (or project `.agents/skills/deepbioisostere`)
+- **Claude Code**: `~/.claude/skills/deepbioisostere` (or project `.claude/skills/deepbioisostere`)
 
 ### 3. Hosted Web UI + Remote MCP (zero local install)
 
